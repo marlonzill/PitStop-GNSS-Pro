@@ -92,23 +92,23 @@ export const NmeaTerminalTab: React.FC<NmeaTerminalTabProps> = ({
               className="min-h-[40px] px-3.5 py-2 rounded-xl bg-[#DC2626] hover:bg-[#B91C1C] disabled:opacity-40 text-xs font-semibold text-white flex items-center gap-1.5 transition-colors cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" />
-              Salvar Log NMEA (.txt)
+              Salvar Log (.txt)
             </button>
           </div>
         </div>
 
-        {/* Sentence Type Filter */}
-        <div className="flex items-center gap-1 p-1 bg-[#0B0F17] border border-slate-800 rounded-xl overflow-x-auto">
+        {/* Fixed Equal 5-Column Sentence Filter Grid (No Horizontal Scroll) */}
+        <div className="grid grid-cols-5 gap-1 p-1 bg-[#0B0F17] border border-slate-800 rounded-xl w-full">
           {(['ALL', 'GGA', 'RMC', 'GSV', 'GSA'] as SentenceFilter[]).map((t) => (
             <button
               key={t}
               type="button"
               onClick={() => setTypeFilter(t)}
-              className={`min-h-[34px] px-3 py-1 rounded-lg text-xs font-mono font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`min-h-[36px] px-1 py-1.5 rounded-lg text-[11px] sm:text-xs font-mono font-semibold text-center transition-colors truncate cursor-pointer ${
                 typeFilter === t ? 'bg-[#DC2626] text-white' : 'text-slate-400 hover:text-white'
               }`}
             >
-              {t === 'ALL' ? 'Todas' : `$**${t}`}
+              {t === 'ALL' ? 'Todas' : t}
             </button>
           ))}
         </div>

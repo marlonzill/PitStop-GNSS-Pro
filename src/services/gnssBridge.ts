@@ -6,6 +6,7 @@ import { buildNmeaSentence } from '../utils/nmeaParser';
 export interface GnssMockOptions {
   staticHoldEnabled: boolean;
   odometerFactor: number;
+  soundAlertEnabled: boolean;
 }
 
 export interface GnssMockPluginInterface {
@@ -14,6 +15,7 @@ export interface GnssMockPluginInterface {
     address: string;
     staticHoldEnabled?: boolean;
     odometerFactor?: number;
+    soundAlertEnabled?: boolean;
   }): Promise<{ connected: boolean; deviceName: string }>;
   disconnectDevice(): Promise<{ disconnected: boolean }>;
   setGnssOptions(options: GnssMockOptions): Promise<{ updated: boolean }>;
@@ -259,6 +261,7 @@ class GnssBridgeService {
         address,
         staticHoldEnabled: options?.staticHoldEnabled ?? true,
         odometerFactor: options?.odometerFactor ?? 1.0,
+        soundAlertEnabled: options?.soundAlertEnabled ?? true,
       });
     }
     const dev = SIMULATED_DEVICES.find((d) => d.address === address) || SIMULATED_DEVICES[0];

@@ -9,7 +9,11 @@ if (!fs.existsSync(javaPkgDir)) {
   fs.mkdirSync(javaPkgDir, { recursive: true });
 }
 
-// 1. Copy native GnssMockPlugin.java and MainActivity.java
+// 1. Copy native GnssForegroundService.java, GnssMockPlugin.java, and MainActivity.java
+fs.copyFileSync(
+  path.resolve('native-android/GnssForegroundService.java'),
+  path.join(javaPkgDir, 'GnssForegroundService.java')
+);
 fs.copyFileSync(
   path.resolve('native-android/GnssMockPlugin.java'),
   path.join(javaPkgDir, 'GnssMockPlugin.java')
@@ -19,7 +23,7 @@ fs.copyFileSync(
   path.join(javaPkgDir, 'MainActivity.java')
 );
 
-// 2. Patch AndroidManifest.xml with Bluetooth + GNSS + Mock Location permissions
+// 2. Patch AndroidManifest.xml with permissions and GnssForegroundService (foregroundServiceType="location")
 if (fs.existsSync(manifestPath)) {
   let manifest = fs.readFileSync(manifestPath, 'utf8');
   const requiredPermissions = [
@@ -31,22 +35,35 @@ if (fs.existsSync(manifestPath)) {
     '<uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />',
     '<uses-permission android:name="android.permission.ACCESS_MOCK_LOCATION" />',
     '<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />',
+    '<uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />',
+    '<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />',
     '<uses-permission android:name="android.permission.WAKE_LOCK" />',
     '<uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />',
   ];
 
-  const missing = requiredPermissions.filter((perm) => {
+  const missingPerms = requiredPermissions.filter((perm) => {
     const match = perm.match(/android:name="([^"]+)"/);
     return match ? !manifest.includes(match[1]) : false;
   });
 
-  if (missing.length > 0) {
+  if (missingPerms.length > 0) {
     manifest = manifest.replace(
       '<application',
-      `    ${missing.join('\n    ')}\n\n    <application`
+      `    ${missingPerms.join('\n    ')}\n\n    <application`
     );
-    fs.writeFileSync(manifestPath, manifest, 'utf8');
   }
+
+  if (!manifest.includes('GnssForegroundService')) {
+    const serviceXml = `
+        <service
+            android:name=".GnssForegroundService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="location" />`;
+    manifest = manifest.replace('</application>', `${serviceXml}\n    </application>`);
+  }
+
+  fs.writeFileSync(manifestPath, manifest, 'utf8');
 }
 
-console.log('Android native GnssMockPlugin and permissions patched successfully.');
+console.log('Android GnssForegroundService, GnssMockPlugin, and manifest permissions patched successfully.');

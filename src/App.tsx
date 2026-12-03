@@ -1,7 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Gauge, Satellite, Terminal } from 'lucide-react';
-import { ConnectionPanel } from './components/ConnectionPanel';
+import {
+  DeviceSelectorBar,
+  PrimaryConnectButton,
+  RallySettingsAccordion,
+} from './components/ConnectionPanel';
 import { GnssStatusTab } from './components/GnssStatusTab';
+import { LiveStatusCard } from './components/LiveStatusCard';
 import { NmeaTerminalTab } from './components/NmeaTerminalTab';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { SatellitesTab } from './components/SatellitesTab';
@@ -16,23 +21,69 @@ import type {
   SatelliteInfo,
 } from './types/gnss';
 import { createInitialTelemetry, NmeaStreamParser } from './utils/nmeaParser';
+import { playSignalLossAlarm, unlockAudioContext } from './utils/soundAlert';
 
 const OFFICIAL_LOGO_SRC =
   '/assets/aistudio/seedream-5.0-flash_Using_the_exact_layout_metallic_chrome_and_crimson_red_typography_style_and_pure-0_fdd5a4e6.jpg';
 
 const MAX_TERMINAL_LOGS = 250;
+const STORAGE_LAST_DEVICE = 'pitstop_last_device_address';
+const STORAGE_AUTO_CONNECT = 'pitstop_auto_connect';
+const STORAGE_SOUND_ALERT = 'pitstop_sound_alert';
+const STORAGE_STATIC_HOLD = 'pitstop_static_hold';
+const STORAGE_ODOMETER_FACTOR = 'pitstop_odometer_factor';
+
+function readBoolStorage(key: string, fallback: boolean): boolean {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (raw === null) return fallback;
+    return raw === 'true';
+  } catch {
+    return fallback;
+  }
+}
+
+function readNumStorage(key: string, fallback: number): number {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (raw === null) return fallback;
+    const parsed = Number.parseFloat(raw);
+    return Number.isNaN(parsed) ? fallback : parsed;
+  } catch {
+    return fallback;
+  }
+}
+
+function readStrStorage(key: string): string {
+  try {
+    return window.localStorage.getItem(key) || '';
+  } catch {
+    return '';
+  }
+}
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('status');
   const [devices, setDevices] = useState<BluetoothDeviceInfo[]>([]);
-  const [selectedAddress, setSelectedAddress] = useState<string>('');
+  const [selectedAddress, setSelectedAddress] = useState<string>(() =>
+    readStrStorage(STORAGE_LAST_DEVICE)
+  );
   const [isRefreshing, setIsRefreshing] = useState(false);
 
   const [connectionState, setConnectionState] = useState<ConnectionState>('disconnected');
-  const [connectedDeviceName, setConnectedDeviceName] = useState<string | null>(null);
 
-  const [staticHoldEnabled, setStaticHoldEnabled] = useState(true);
-  const [odometerFactor, setOdometerFactor] = useState(1.0);
+  const [autoConnectEnabled, setAutoConnectEnabled] = useState<boolean>(() =>
+    readBoolStorage(STORAGE_AUTO_CONNECT, false)
+  );
+  const [soundAlertEnabled, setSoundAlertEnabled] = useState<boolean>(() =>
+    readBoolStorage(STORAGE_SOUND_ALERT, true)
+  );
+  const [staticHoldEnabled, setStaticHoldEnabled] = useState<boolean>(() =>
+    readBoolStorage(STORAGE_STATIC_HOLD, true)
+  );
+  const [odometerFactor, setOdometerFactor] = useState<number>(() =>
+    readNumStorage(STORAGE_ODOMETER_FACTOR, 1.0)
+  );
 
   const [setupStatus, setSetupStatus] = useState<AndroidSetupStatus>({
     bluetoothPermission: false,
@@ -53,10 +104,70 @@ export default function App() {
   const pausedRef = useRef(false);
   pausedRef.current = isTerminalPaused;
 
+  const autoConnectRanRef = useRef(false);
+  const lastPacketAtRef = useRef<number>(0);
+  const hadFixInSessionRef = useRef<boolean>(false);
+  const connectionStateRef = useRef<ConnectionState>(connectionState);
+  connectionStateRef.current = connectionState;
+
+  const soundAlertRef = useRef(soundAlertEnabled);
+  soundAlertRef.current = soundAlertEnabled;
+
+  // Persist rally cockpit settings in localStorage
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(STORAGE_AUTO_CONNECT, String(autoConnectEnabled));
+      window.localStorage.setItem(STORAGE_SOUND_ALERT, String(soundAlertEnabled));
+      window.localStorage.setItem(STORAGE_STATIC_HOLD, String(staticHoldEnabled));
+      window.localStorage.setItem(STORAGE_ODOMETER_FACTOR, String(odometerFactor));
+      if (selectedAddress) {
+        window.localStorage.setItem(STORAGE_LAST_DEVICE, selectedAddress);
+      }
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [autoConnectEnabled, soundAlertEnabled, staticHoldEnabled, odometerFactor, selectedAddress]);
+
+  // Sync live options to parser & native ForegroundService
   useEffect(() => {
     parserRef.current.setOptions({ staticHoldEnabled, odometerFactor });
-    gnssBridge.setGnssOptions({ staticHoldEnabled, odometerFactor });
-  }, [staticHoldEnabled, odometerFactor]);
+    gnssBridge.setGnssOptions({
+      staticHoldEnabled,
+      odometerFactor,
+      soundAlertEnabled,
+    });
+  }, [staticHoldEnabled, odometerFactor, soundAlertEnabled]);
+
+  const connectToAddress = useCallback(
+    async (address: string) => {
+      if (!address) return;
+      unlockAudioContext();
+      setFeedbackMsg(null);
+      setConnectionState('connecting');
+      hadFixInSessionRef.current = false;
+      lastPacketAtRef.current = Date.now();
+
+      try {
+        const res = await gnssBridge.connectDevice(address, {
+          staticHoldEnabled,
+          odometerFactor,
+          soundAlertEnabled,
+        });
+        if (res.connected) {
+          setConnectionState('connected');
+          lastPacketAtRef.current = Date.now();
+          setFeedbackMsg(`Conectado a ${res.deviceName}. Foreground Service 10 Hz ativo.`);
+        } else {
+          setConnectionState('disconnected');
+          setFeedbackMsg('Não foi possível conectar ao receptor Bluetooth.');
+        }
+      } catch {
+        setConnectionState('disconnected');
+        setFeedbackMsg('Erro de conexão SPP. Verifique se o receptor está ligado e pareado.');
+      }
+    },
+    [staticHoldEnabled, odometerFactor, soundAlertEnabled]
+  );
 
   const loadInitialState = useCallback(async () => {
     setIsRefreshing(true);
@@ -67,22 +178,34 @@ export default function App() {
       ]);
       setSetupStatus(status);
       setDevices(paired);
+
       if (paired.length > 0) {
-        setSelectedAddress((prev) =>
-          prev && paired.some((d) => d.address === prev) ? prev : paired[0].address
-        );
+        const saved = readStrStorage(STORAGE_LAST_DEVICE);
+        const resolved =
+          saved && paired.some((d) => d.address === saved) ? saved : paired[0].address;
+        setSelectedAddress(resolved);
+
+        if (
+          !autoConnectRanRef.current &&
+          readBoolStorage(STORAGE_AUTO_CONNECT, false) &&
+          connectionStateRef.current === 'disconnected'
+        ) {
+          autoConnectRanRef.current = true;
+          connectToAddress(resolved);
+        }
       }
     } catch {
       setFeedbackMsg('Não foi possível listar os dispositivos Bluetooth pareados.');
     } finally {
       setIsRefreshing(false);
     }
-  }, []);
+  }, [connectToAddress]);
 
   useEffect(() => {
     loadInitialState();
   }, [loadInitialState]);
 
+  // NMEA stream + Native Watchdog listener
   useEffect(() => {
     let cleanupNmea: (() => Promise<void>) | null = null;
     let cleanupConn: (() => Promise<void>) | null = null;
@@ -91,7 +214,15 @@ export default function App() {
     gnssBridge
       .addNmeaListener(({ sentence, timestamp }) => {
         if (!active) return;
+        lastPacketAtRef.current = Date.now();
+
         const parsed = parserRef.current.ingestSentence(sentence, timestamp);
+        if (parsed.telemetry.fixQuality > 0) {
+          hadFixInSessionRef.current = true;
+        } else if (hadFixInSessionRef.current && soundAlertRef.current) {
+          playSignalLossAlarm();
+        }
+
         setTelemetry(parsed.telemetry);
         setSatellites(parsed.satellites);
 
@@ -126,8 +257,12 @@ export default function App() {
         if (!active) return;
         setConnectionState(state);
         if (state === 'reconnecting') {
-          setFeedbackMsg('Watchdog 500ms: perda de fluxo detectada. Reconectando receptor automaticamente...');
+          setFeedbackMsg('Watchdog 500ms: perda de fluxo detectada. Reconectando automaticamente...');
+          if (soundAlertRef.current) {
+            playSignalLossAlarm();
+          }
         } else if (state === 'connected') {
+          lastPacketAtRef.current = Date.now();
           setFeedbackMsg('Fluxo 10 Hz restabelecido com sucesso.');
         }
       })
@@ -142,6 +277,19 @@ export default function App() {
       if (cleanupConn) cleanupConn();
     };
   }, []);
+
+  // Web/UI Safety Alarm Watchdog (> 1.5s NMEA outage while connected)
+  useEffect(() => {
+    if (connectionState !== 'connected' && connectionState !== 'reconnecting') return;
+    const timer = window.setInterval(() => {
+      if (!soundAlertRef.current) return;
+      const elapsed = Date.now() - lastPacketAtRef.current;
+      if (lastPacketAtRef.current > 0 && elapsed > 1500) {
+        playSignalLossAlarm();
+      }
+    }, 450);
+    return () => window.clearInterval(timer);
+  }, [connectionState]);
 
   const handleRefreshDevices = async () => {
     setFeedbackMsg(null);
@@ -200,7 +348,7 @@ export default function App() {
       setFeedbackMsg(
         res.ignored
           ? 'Modo Rally 100%: app liberado das restrições de bateria e economia de energia.'
-          : 'Confirme "Permitir" no diálogo do Android para manter o SPP 10 Hz em segundo plano sem suspensão.'
+          : 'Confirme "Permitir" no diálogo do Android para manter o SPP 10 Hz sem suspensão.'
       );
     } catch {
       setFeedbackMsg('Não foi possível abrir a lista de otimização de bateria do Android.');
@@ -208,39 +356,21 @@ export default function App() {
   };
 
   const handleConnectToggle = async () => {
+    unlockAudioContext();
     setFeedbackMsg(null);
+
     if (connectionState === 'connected' || connectionState === 'reconnecting') {
       await gnssBridge.disconnectDevice();
       parserRef.current.reset();
+      hadFixInSessionRef.current = false;
       setConnectionState('disconnected');
-      setConnectedDeviceName(null);
       setTelemetry(createInitialTelemetry());
       setSatellites([]);
-      setFeedbackMsg('Desconectado. WakeLock liberado e GPS interno do Android restaurado.');
+      setFeedbackMsg('Desconectado. GPS interno do Android restaurado.');
       return;
     }
 
-    if (!selectedAddress) return;
-    setConnectionState('connecting');
-    try {
-      const res = await gnssBridge.connectDevice(selectedAddress, {
-        staticHoldEnabled,
-        odometerFactor,
-      });
-      if (res.connected) {
-        setConnectionState('connected');
-        setConnectedDeviceName(res.deviceName);
-        setFeedbackMsg(
-          `Conectado a ${res.deviceName}. Modo Rally 10 Hz (64-bit + WakeLock + Watchdog 500ms) ativo.`
-        );
-      } else {
-        setConnectionState('disconnected');
-        setFeedbackMsg('Não foi possível conectar ao receptor Bluetooth.');
-      }
-    } catch {
-      setConnectionState('disconnected');
-      setFeedbackMsg('Erro de conexão SPP. Verifique se o receptor está ligado e pareado.');
-    }
+    await connectToAddress(selectedAddress);
   };
 
   const handleClearLogs = () => {
@@ -269,12 +399,13 @@ export default function App() {
     { id: 'terminal', label: 'Terminal NMEA', icon: <Terminal className="w-5 h-5" /> },
   ];
 
+  const isStreamLocked = connectionState === 'connected' || connectionState === 'reconnecting';
+
   return (
     <div className="min-h-screen flex flex-col bg-[#0B0F17] text-slate-100">
-      {/* Sticky Compact Top Bar (48px, 3-zone contract) */}
+      {/* Sticky Compact Top Header (48px) */}
       <header className="sticky top-0 z-30 h-12 bg-black/95 backdrop-blur-md border-b border-slate-800/80 px-4 sm:px-6">
         <div className="max-w-7xl mx-auto h-full flex items-center justify-between gap-4 sm:gap-8">
-          {/* Zone 1: Official Pure-Black PitStop GNSS Pro Emblem (mix-blend-lighten) */}
           <a
             href="#top"
             onClick={(e) => {
@@ -294,7 +425,6 @@ export default function App() {
             </span>
           </a>
 
-          {/* Zone 2: Desktop Single-Line Tab Navigation */}
           <nav className="hidden md:flex items-center gap-6" aria-label="Navegação Principal">
             {navItems.map((item) => {
               const isActive = activeTab === item.id;
@@ -315,7 +445,6 @@ export default function App() {
             })}
           </nav>
 
-          {/* Zone 3: Primary Header Status / PWA Install */}
           <div className="flex items-center gap-3 shrink-0">
             <span className="hidden sm:inline font-mono text-xs tabular-nums text-slate-300 whitespace-nowrap">
               {connectionState === 'reconnecting'
@@ -329,61 +458,110 @@ export default function App() {
         </div>
       </header>
 
-      {/* Main Content */}
-      <main id="top" className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 pt-4 pb-24 md:pb-8 space-y-5">
-        {/* Opening Visual Highlight Banner with New PitStop GNSS Pro Logo (mix-blend-lighten) */}
-        <div className="relative rounded-2xl overflow-hidden border border-slate-800/90 bg-gradient-to-r from-[#06080D] via-[#111827] to-[#0B0F17] px-5 sm:px-7 py-4 sm:py-5 flex flex-col sm:flex-row items-center justify-between gap-4">
-          <div className="min-w-0 flex-1 text-center sm:text-left">
-            <div className="text-xs font-medium text-[#EF4444]">
-              Engenharia GNSS · 64-bit Double · Zero Economia de Energia
-            </div>
-            <h1 className="font-display text-xl sm:text-3xl font-bold text-white tracking-tight mt-0.5">
-              Garmin GLO 2 &amp; Provedor GNSS 10 Hz
-            </h1>
-            <p className="text-xs sm:text-sm text-slate-300 mt-1 max-w-xl">
-              Assuma o GPS do Android com 8 casas decimais, WakeLock ativo e trava anti-deriva de largada.
-            </p>
-          </div>
-          <div className="shrink-0 flex items-center justify-center">
-            <img
-              src={OFFICIAL_LOGO_SRC}
-              alt="PitStop GNSS Pro"
-              className="h-24 sm:h-28 w-auto object-contain mix-blend-lighten select-none"
-              referrerPolicy="no-referrer"
-            />
-          </div>
-        </div>
+      {/* Main Rally Cockpit Content (No giant top clutter banner) */}
+      <main id="top" className="flex-1 w-full max-w-7xl mx-auto px-3.5 sm:px-6 pt-3.5 pb-24 md:pb-8 space-y-3.5">
+        {/* Prominent Color-Coded Live Status Card */}
+        <LiveStatusCard connectionState={connectionState} telemetry={telemetry} />
 
-        {/* Responsive Cockpit Grid: Left Connector + Right Tab Viewport */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-          {/* Connector Panel: Always visible on Desktop left column; visible on Mobile inside GNSS Status tab */}
-          <div className={`lg:col-span-4 ${activeTab === 'status' ? 'block' : 'hidden lg:block'}`}>
-            <ConnectionPanel
+        {/* Cockpit Workspace */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+          {/* Desktop Left Column: Selector + 56px CTA + Collapsible Android Settings */}
+          <div className="hidden lg:block lg:col-span-4 space-y-3.5">
+            <DeviceSelectorBar
               devices={devices}
               selectedAddress={selectedAddress}
               onSelectDevice={setSelectedAddress}
               onRefreshDevices={handleRefreshDevices}
               isRefreshing={isRefreshing}
+              disabled={isStreamLocked}
+            />
+
+            <PrimaryConnectButton
               connectionState={connectionState}
-              connectedDeviceName={connectedDeviceName}
+              hasSelectedDevice={!!selectedAddress}
               onConnectToggle={handleConnectToggle}
+            />
+
+            <RallySettingsAccordion
               setupStatus={setupStatus}
               onRequestPermissions={handleRequestPermissions}
               onOpenDevSettings={handleOpenDevSettings}
               onRequestBatteryWhitelist={handleRequestBatteryWhitelist}
+              autoConnectEnabled={autoConnectEnabled}
+              onToggleAutoConnect={() => setAutoConnectEnabled((p) => !p)}
+              soundAlertEnabled={soundAlertEnabled}
+              onToggleSoundAlert={() => {
+                unlockAudioContext();
+                setSoundAlertEnabled((p) => !p);
+              }}
+              onTestSoundAlert={() => {
+                unlockAudioContext();
+                playSignalLossAlarm();
+              }}
               staticHoldEnabled={staticHoldEnabled}
-              onToggleStaticHold={() => setStaticHoldEnabled((prev) => !prev)}
+              onToggleStaticHold={() => setStaticHoldEnabled((p) => !p)}
               odometerFactor={odometerFactor}
               onChangeOdometerFactor={setOdometerFactor}
               feedbackMsg={feedbackMsg}
             />
           </div>
 
-          {/* Active Tab Content */}
-          <div className="lg:col-span-8">
+          {/* Main Tab Area */}
+          <div className="lg:col-span-8 space-y-3.5">
             {activeTab === 'status' && (
-              <GnssStatusTab telemetry={telemetry} connectionState={connectionState} />
+              <>
+                {/* Mobile 1-Line Selector */}
+                <div className="lg:hidden">
+                  <DeviceSelectorBar
+                    devices={devices}
+                    selectedAddress={selectedAddress}
+                    onSelectDevice={setSelectedAddress}
+                    onRefreshDevices={handleRefreshDevices}
+                    isRefreshing={isRefreshing}
+                    disabled={isStreamLocked}
+                  />
+                </div>
+
+                {/* Giant Speedometer + Coords + Altitude + Satellites */}
+                <GnssStatusTab telemetry={telemetry} />
+
+                {/* Mobile 56px Thumb CTA directly below Speedometer panel */}
+                <div className="lg:hidden">
+                  <PrimaryConnectButton
+                    connectionState={connectionState}
+                    hasSelectedDevice={!!selectedAddress}
+                    onConnectToggle={handleConnectToggle}
+                  />
+                </div>
+
+                {/* Mobile Collapsible Settings & Android Diagnostics */}
+                <div className="lg:hidden">
+                  <RallySettingsAccordion
+                    setupStatus={setupStatus}
+                    onRequestPermissions={handleRequestPermissions}
+                    onOpenDevSettings={handleOpenDevSettings}
+                    onRequestBatteryWhitelist={handleRequestBatteryWhitelist}
+                    autoConnectEnabled={autoConnectEnabled}
+                    onToggleAutoConnect={() => setAutoConnectEnabled((p) => !p)}
+                    soundAlertEnabled={soundAlertEnabled}
+                    onToggleSoundAlert={() => {
+                      unlockAudioContext();
+                      setSoundAlertEnabled((p) => !p);
+                    }}
+                    onTestSoundAlert={() => {
+                      unlockAudioContext();
+                      playSignalLossAlarm();
+                    }}
+                    staticHoldEnabled={staticHoldEnabled}
+                    onToggleStaticHold={() => setStaticHoldEnabled((p) => !p)}
+                    odometerFactor={odometerFactor}
+                    onChangeOdometerFactor={setOdometerFactor}
+                    feedbackMsg={feedbackMsg}
+                  />
+                </div>
+              </>
             )}
+
             {activeTab === 'satellites' && (
               <SatellitesTab
                 satellites={satellites}
@@ -391,6 +569,7 @@ export default function App() {
                 satellitesVisible={telemetry.satellitesVisible}
               />
             )}
+
             {activeTab === 'terminal' && (
               <NmeaTerminalTab
                 logs={nmeaLogs}
@@ -404,13 +583,13 @@ export default function App() {
           </div>
         </div>
 
-        {/* Brand Signature Footer */}
+        {/* Clean Signature Footer */}
         <footer className="pt-4 border-t border-slate-800/80 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-400">
           <div className="flex items-center gap-3">
             <img
               src={OFFICIAL_LOGO_SRC}
               alt="PitStop GNSS Pro"
-              className="h-9 w-auto object-contain mix-blend-lighten select-none shrink-0"
+              className="h-8 w-auto object-contain mix-blend-lighten select-none shrink-0"
               referrerPolicy="no-referrer"
             />
             <span className="font-medium text-slate-300">
@@ -418,7 +597,7 @@ export default function App() {
             </span>
           </div>
           <span className="font-mono text-[11px] text-slate-500">
-            com.pitstop.gnss · NMEA 0183 / Mock Provider
+            com.pitstop.gnss · Modo Cockpit de Rally
           </span>
         </footer>
       </main>
