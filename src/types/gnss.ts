@@ -80,6 +80,18 @@ export interface AndroidSetupStatus {
   isNativeAndroid: boolean;
 }
 
+export interface DeviceCompatibilityInfo {
+  manufacturer: string;
+  model: string;
+  androidRelease: string;
+  sdkInt: number;
+  systemLocationEnabled: boolean;
+  batteryOptimizationIgnored: boolean;
+  mockLocationEnabled: boolean;
+  locationPermission: boolean;
+  bluetoothPermission: boolean;
+}
+
 export interface BlackboxEvent {
   timestamp: string;
   type: 'CONNECT' | 'FALLBACK' | 'DISCONNECT' | 'WATCHDOG' | 'ERROR' | 'DROP' | 'FIX_LOST' | 'BATTERY' | string;

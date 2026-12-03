@@ -39,6 +39,7 @@ if (fs.existsSync(manifestPath)) {
     '<uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />',
     '<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />',
     '<uses-permission android:name="android.permission.WAKE_LOCK" />',
+    '<uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />',
     '<uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />',
   ];
 

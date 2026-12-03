@@ -8,6 +8,7 @@ import android.bluetooth.BluetoothDevice;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.location.LocationManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.PowerManager;
@@ -213,6 +214,81 @@ public class GnssMockPlugin extends Plugin implements GnssForegroundService.Tele
     }
 
     @PluginMethod
+    public void getDeviceCompatibilityInfo(PluginCall call) {
+        JSObject res = new JSObject();
+        res.put("manufacturer", Build.MANUFACTURER != null ? Build.MANUFACTURER : "Android");
+        res.put("model", Build.MODEL != null ? Build.MODEL : "Dispositivo");
+        res.put("androidRelease", Build.VERSION.RELEASE != null ? Build.VERSION.RELEASE : String.valueOf(Build.VERSION.SDK_INT));
+        res.put("sdkInt", Build.VERSION.SDK_INT);
+        res.put("systemLocationEnabled", checkSystemLocationEnabled());
+        res.put("batteryOptimizationIgnored", checkBatteryOptimizationIgnored());
+        res.put("mockLocationEnabled", checkMockLocationApp());
+
+        boolean locOk = ContextCompat.checkSelfPermission(getContext(), Manifest.permission.ACCESS_FINE_LOCATION)
+            == PackageManager.PERMISSION_GRANTED;
+        boolean btOk = Build.VERSION.SDK_INT < Build.VERSION_CODES.S
+            || ContextCompat.checkSelfPermission(getContext(), Manifest.permission.BLUETOOTH_CONNECT)
+                == PackageManager.PERMISSION_GRANTED;
+        res.put("locationPermission", locOk);
+        res.put("bluetoothPermission", btOk);
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void openLocationSettings(PluginCall call) {
+        try {
+            Intent intent = new Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            getContext().startActivity(intent);
+            JSObject res = new JSObject();
+            res.put("opened", true);
+            res.put("systemLocationEnabled", checkSystemLocationEnabled());
+            call.resolve(res);
+        } catch (Exception e) {
+            call.reject("Não foi possível abrir ajustes de Localização: " + e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void openSystemBluetoothBatterySettings(PluginCall call) {
+        String[] candidatePackages = new String[] {
+            "com.android.bluetooth",
+            "com.google.android.bluetooth",
+            "com.samsung.android.bluetooth"
+        };
+        PackageManager pm = getContext().getPackageManager();
+        for (String pkg : candidatePackages) {
+            try {
+                pm.getPackageInfo(pkg, 0);
+                Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+                intent.setData(Uri.parse("package:" + pkg));
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                if (intent.resolveActivity(pm) != null) {
+                    getContext().startActivity(intent);
+                    JSObject res = new JSObject();
+                    res.put("opened", true);
+                    res.put("packageName", pkg);
+                    call.resolve(res);
+                    return;
+                }
+            } catch (Exception ignored) {}
+        }
+
+        // Safe OEM fallback to system Bluetooth settings
+        try {
+            Intent btIntent = new Intent(Settings.ACTION_BLUETOOTH_SETTINGS);
+            btIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            getContext().startActivity(btIntent);
+            JSObject res = new JSObject();
+            res.put("opened", true);
+            res.put("packageName", "settings.bluetooth");
+            call.resolve(res);
+        } catch (Exception e) {
+            call.reject("Não foi possível abrir os ajustes de bateria do Bluetooth: " + e.getMessage());
+        }
+    }
+
+    @PluginMethod
     public void openDeveloperSettings(PluginCall call) {
         try {
             Intent intent = new Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS);
@@ -301,6 +377,20 @@ public class GnssMockPlugin extends Plugin implements GnssForegroundService.Tele
         }
     }
 
+    private boolean checkSystemLocationEnabled() {
+        try {
+            LocationManager lm = (LocationManager) getContext().getSystemService(Context.LOCATION_SERVICE);
+            if (lm == null) return false;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                return lm.isLocationEnabled();
+            }
+            return lm.isProviderEnabled(LocationManager.GPS_PROVIDER)
+                || lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER);
+        } catch (Exception e) {
+            return true;
+        }
+    }
+
     @PluginMethod
     public void setGnssOptions(PluginCall call) {
         Boolean hold = call.getBoolean("staticHoldEnabled", false);
@@ -323,6 +413,17 @@ public class GnssMockPlugin extends Plugin implements GnssForegroundService.Tele
         String address = call.getString("address");
         if (address == null || address.isEmpty()) {
             call.reject("Endereço MAC do receptor Bluetooth obrigatório.");
+            return;
+        }
+
+        // Android 9 & 10 require system Location master toggle ON to allow Bluetooth SPP sockets
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.Q && !checkSystemLocationEnabled()) {
+            try {
+                Intent locIntent = new Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS);
+                locIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                getContext().startActivity(locIntent);
+            } catch (Exception ignored) {}
+            call.reject("Localização do sistema desligada (obrigatória no Android 9/10 para Bluetooth SPP). Ative o GPS do celular e tente novamente.");
             return;
         }
 

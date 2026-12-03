@@ -25,6 +25,7 @@ import android.location.LocationManager;
 import android.location.provider.ProviderProperties;
 import android.media.AudioManager;
 import android.media.ToneGenerator;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
@@ -317,6 +318,7 @@ public class GnssForegroundService extends Service {
     private Thread readerThread;
     private ScheduledExecutorService watchdogExecutor;
     private PowerManager.WakeLock wakeLock;
+    private WifiManager.WifiLock wifiLock;
     private ToneGenerator toneGenerator;
 
     // 64-bit double precision GNSS state
@@ -387,7 +389,12 @@ public class GnssForegroundService extends Service {
     private void startForegroundCompat(String contentText, String title) {
         Notification notification = buildNotification(title, contentText);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION);
+            try {
+                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION);
+            } catch (SecurityException se) {
+                // Safe fallback if OEM restricts foregroundServiceType before permission completes
+                startForeground(NOTIFICATION_ID, notification);
+            }
         } else {
             startForeground(NOTIFICATION_ID, notification);
         }
@@ -1263,6 +1270,18 @@ public class GnssForegroundService extends Service {
                 wakeLock.acquire();
             }
         } catch (Exception ignored) {}
+
+        try {
+            WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+            if (wm != null) {
+                int lockMode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                    ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                    : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+                wifiLock = wm.createWifiLock(lockMode, "PitStopGNSS:RallyWifiLock");
+                wifiLock.setReferenceCounted(false);
+                wifiLock.acquire();
+            }
+        } catch (Exception ignored) {}
     }
 
     private void releaseRallyWakeLock() {
@@ -1273,6 +1292,14 @@ public class GnssForegroundService extends Service {
                 }
             } catch (Exception ignored) {}
             wakeLock = null;
+        }
+        if (wifiLock != null) {
+            try {
+                if (wifiLock.isHeld()) {
+                    wifiLock.release();
+                }
+            } catch (Exception ignored) {}
+            wifiLock = null;
         }
     }
 

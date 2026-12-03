@@ -5,6 +5,7 @@ import type {
   BlackboxDiagnostics,
   BlackboxEvent,
   BluetoothDeviceInfo,
+  DeviceCompatibilityInfo,
   ReceiverBatteryInfo,
   ReceiverBatteryStatus,
 } from '../types/gnss';
@@ -35,6 +36,9 @@ export interface GnssMockPluginInterface {
     source: string;
     temperatureC: number | null;
   }>;
+  getDeviceCompatibilityInfo(): Promise<DeviceCompatibilityInfo>;
+  openLocationSettings(): Promise<{ opened: boolean; systemLocationEnabled: boolean }>;
+  openSystemBluetoothBatterySettings(): Promise<{ opened: boolean; packageName?: string }>;
   requestPermissions(): Promise<{ bluetoothPermission: boolean; locationPermission: boolean }>;
   openDeveloperSettings(): Promise<{ opened: boolean }>;
   isMockLocationEnabled(): Promise<{ enabled: boolean }>;
@@ -275,18 +279,62 @@ class GnssBridgeService {
     return { ...this.simBattery };
   }
 
+  async getDeviceCompatibilityInfo(): Promise<DeviceCompatibilityInfo> {
+    if (this.isNativeAndroid()) {
+      return await NativeGnssMock.getDeviceCompatibilityInfo();
+    }
+    const info = detectBrowserPlatform();
+    const match = info.os.match(/Android\s+([0-9.]+)/i);
+    const release = match ? match[1] : '15';
+    const sdkMap: Record<string, number> = {
+      '9': 28,
+      '10': 29,
+      '11': 30,
+      '12': 31,
+      '13': 33,
+      '14': 34,
+      '15': 35,
+      '16': 36,
+    };
+    const major = release.split('.')[0];
+    return {
+      manufacturer: 'Android',
+      model: info.model,
+      androidRelease: release,
+      sdkInt: sdkMap[major] || 35,
+      systemLocationEnabled: true,
+      batteryOptimizationIgnored: this.simStatus.batteryOptimizationIgnored,
+      mockLocationEnabled: this.simStatus.mockLocationEnabled,
+      locationPermission: this.simStatus.locationPermission,
+      bluetoothPermission: this.simStatus.bluetoothPermission,
+    };
+  }
+
+  async openLocationSettings(): Promise<{ opened: boolean; systemLocationEnabled: boolean }> {
+    if (this.isNativeAndroid()) {
+      return await NativeGnssMock.openLocationSettings();
+    }
+    return { opened: true, systemLocationEnabled: true };
+  }
+
+  async openSystemBluetoothBatterySettings(): Promise<{ opened: boolean; packageName?: string }> {
+    if (this.isNativeAndroid()) {
+      return await NativeGnssMock.openSystemBluetoothBatterySettings();
+    }
+    return { opened: true, packageName: 'com.android.bluetooth' };
+  }
+
   async getSetupStatus(): Promise<AndroidSetupStatus> {
     if (this.isNativeAndroid()) {
       try {
-        const [mockRes, battRes] = await Promise.all([
-          NativeGnssMock.isMockLocationEnabled(),
-          NativeGnssMock.isBatteryOptimizationIgnored(),
-        ]);
+        const compat = await NativeGnssMock.getDeviceCompatibilityInfo();
+        this.simStatus.bluetoothPermission = compat.bluetoothPermission;
+        this.simStatus.locationPermission = compat.locationPermission;
         return {
-          bluetoothPermission: this.simStatus.bluetoothPermission,
-          locationPermission: this.simStatus.locationPermission,
-          mockLocationEnabled: mockRes.enabled,
-          batteryOptimizationIgnored: battRes.ignored,
+          bluetoothPermission: compat.bluetoothPermission,
+          locationPermission: compat.locationPermission,
+          mockLocationEnabled: compat.mockLocationEnabled,
+          batteryOptimizationIgnored: compat.batteryOptimizationIgnored,
           isNativeAndroid: true,
         };
       } catch {

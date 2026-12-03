@@ -27,6 +27,7 @@ import type {
   BlackboxDiagnostics,
   BluetoothDeviceInfo,
   ConnectionState,
+  DeviceCompatibilityInfo,
   GnssTelemetry,
   NmeaLogEntry,
   ReceiverBatteryInfo,
@@ -111,6 +112,7 @@ export default function App() {
     batteryOptimizationIgnored: false,
     isNativeAndroid: false,
   });
+  const [deviceCompat, setDeviceCompat] = useState<DeviceCompatibilityInfo | null>(null);
   const [feedbackMsg, setFeedbackMsg] = useState<string | null>(null);
 
   const [telemetry, setTelemetry] = useState<GnssTelemetry>(() => createInitialTelemetry());
@@ -203,9 +205,18 @@ export default function App() {
           setConnectionState('disconnected');
           setFeedbackMsg('Não foi possível conectar ao receptor Bluetooth.');
         }
-      } catch {
+      } catch (err) {
         setConnectionState('disconnected');
-        setFeedbackMsg('Erro de conexão SPP. Verifique se o receptor está ligado e pareado.');
+        const message = err instanceof Error ? err.message : '';
+        setFeedbackMsg(
+          message && message.trim().length > 0
+            ? message
+            : 'Erro de conexão SPP. Verifique se o receptor está ligado e pareado.'
+        );
+        gnssBridge
+          .getDeviceCompatibilityInfo()
+          .then((compat) => setDeviceCompat(compat))
+          .catch(() => {});
       }
     },
     [staticHoldEnabled, odometerFactor, soundAlertEnabled, refreshDiagnostics]
@@ -214,12 +225,14 @@ export default function App() {
   const loadInitialState = useCallback(async () => {
     setIsRefreshing(true);
     try {
-      const [status, paired] = await Promise.all([
+      const [status, paired, compat] = await Promise.all([
         gnssBridge.getSetupStatus(),
         gnssBridge.getPairedDevices(),
+        gnssBridge.getDeviceCompatibilityInfo(),
       ]);
       setSetupStatus(status);
       setDevices(paired);
+      setDeviceCompat(compat);
 
       if (paired.length > 0) {
         const saved = readStrStorage(STORAGE_LAST_DEVICE);
@@ -273,6 +286,15 @@ export default function App() {
             if (info.status !== 'unknown' || info.percent !== null) {
               setBtBattery(info);
             }
+          })
+          .catch(() => {});
+        Promise.all([
+          gnssBridge.getSetupStatus(),
+          gnssBridge.getDeviceCompatibilityInfo(),
+        ])
+          .then(([status, compat]) => {
+            setSetupStatus(status);
+            setDeviceCompat(compat);
           })
           .catch(() => {});
         refreshDiagnostics();
@@ -486,6 +508,35 @@ export default function App() {
       );
     } catch {
       setFeedbackMsg('Não foi possível abrir a lista de otimização de bateria do Android.');
+    }
+  };
+
+  const handleOpenSystemBluetoothBattery = async () => {
+    try {
+      await gnssBridge.openSystemBluetoothBatterySettings();
+      setFeedbackMsg(
+        'Em Informações do App Bluetooth, toque em Bateria -> Irrestrito para eliminar atrasos de 10–20s.'
+      );
+    } catch {
+      setFeedbackMsg(
+        'Abra Ajustes > Aplicativos > Mostrar apps do sistema > Bluetooth > Bateria > Irrestrito.'
+      );
+    }
+  };
+
+  const handleOpenLocationSettings = async () => {
+    try {
+      const res = await gnssBridge.openLocationSettings();
+      setDeviceCompat((prev) =>
+        prev ? { ...prev, systemLocationEnabled: res.systemLocationEnabled } : prev
+      );
+      setFeedbackMsg(
+        res.systemLocationEnabled
+          ? 'Localização do sistema ativada. Bluetooth SPP pronto para uso.'
+          : 'Ative a Localização (GPS) do celular para liberar o Bluetooth SPP no Android 9–11.'
+      );
+    } catch {
+      setFeedbackMsg('Abra Ajustes > Localização e ative o GPS do sistema.');
     }
   };
 
@@ -732,9 +783,12 @@ export default function App() {
 
             <RallySettingsAccordion
               setupStatus={setupStatus}
+              deviceCompat={deviceCompat}
               onRequestPermissions={handleRequestPermissions}
               onOpenDevSettings={handleOpenDevSettings}
               onRequestBatteryWhitelist={handleRequestBatteryWhitelist}
+              onOpenSystemBluetoothBattery={handleOpenSystemBluetoothBattery}
+              onOpenLocationSettings={handleOpenLocationSettings}
               autoConnectEnabled={autoConnectEnabled}
               onToggleAutoConnect={() => setAutoConnectEnabled((p) => !p)}
               soundAlertEnabled={soundAlertEnabled}
@@ -788,9 +842,12 @@ export default function App() {
                 <div className="lg:hidden space-y-3">
                   <RallySettingsAccordion
                     setupStatus={setupStatus}
+                    deviceCompat={deviceCompat}
                     onRequestPermissions={handleRequestPermissions}
                     onOpenDevSettings={handleOpenDevSettings}
                     onRequestBatteryWhitelist={handleRequestBatteryWhitelist}
+                    onOpenSystemBluetoothBattery={handleOpenSystemBluetoothBattery}
+                    onOpenLocationSettings={handleOpenLocationSettings}
                     autoConnectEnabled={autoConnectEnabled}
                     onToggleAutoConnect={() => setAutoConnectEnabled((p) => !p)}
                     soundAlertEnabled={soundAlertEnabled}
