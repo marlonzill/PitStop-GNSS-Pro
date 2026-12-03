@@ -4,6 +4,7 @@ import path from 'path';
 const androidDir = path.resolve('android');
 const javaPkgDir = path.join(androidDir, 'app/src/main/java/com/pitstop/gnss');
 const manifestPath = path.join(androidDir, 'app/src/main/AndroidManifest.xml');
+const stylesPath = path.join(androidDir, 'app/src/main/res/values/styles.xml');
 
 if (!fs.existsSync(javaPkgDir)) {
   fs.mkdirSync(javaPkgDir, { recursive: true });
@@ -66,4 +67,28 @@ if (fs.existsSync(manifestPath)) {
   fs.writeFileSync(manifestPath, manifest, 'utf8');
 }
 
-console.log('Android GnssForegroundService, GnssMockPlugin, and manifest permissions patched successfully.');
+// 3. Patch styles.xml for dark StatusBar & NavigationBar without overlapping WebView
+if (fs.existsSync(stylesPath)) {
+  let styles = fs.readFileSync(stylesPath, 'utf8');
+  const statusItems = [
+    '<item name="android:statusBarColor">#0B0F17</item>',
+    '<item name="android:navigationBarColor">#0B0F17</item>',
+    '<item name="android:windowLightStatusBar">false</item>',
+    '<item name="android:fitsSystemWindows">true</item>',
+  ];
+
+  const missingStyleItems = statusItems.filter((item) => {
+    const match = item.match(/name="([^"]+)"/);
+    return match ? !styles.includes(match[1]) : false;
+  });
+
+  if (missingStyleItems.length > 0 && styles.includes('</style>')) {
+    styles = styles.replace(
+      '</style>',
+      `    ${missingStyleItems.join('\n        ')}\n    </style>`
+    );
+    fs.writeFileSync(stylesPath, styles, 'utf8');
+  }
+}
+
+console.log('Android GnssForegroundService, GnssMockPlugin, MainActivity StatusBar/Insets, and manifest patched successfully.');

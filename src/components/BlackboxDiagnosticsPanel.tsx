@@ -10,7 +10,7 @@ interface BlackboxDiagnosticsPanelProps {
 
 export const BlackboxDiagnosticsPanel: React.FC<BlackboxDiagnosticsPanelProps> = ({
   diagnostics,
-  staticHoldEnabled = true,
+  staticHoldEnabled = false,
   receiverBattery = null,
 }) => {
   const [isOpen, setIsOpen] = useState(false);
@@ -18,7 +18,7 @@ export const BlackboxDiagnosticsPanel: React.FC<BlackboxDiagnosticsPanelProps> =
 
   const buildReportText = (): string => {
     const watchdogLabel = diagnostics ? `${diagnostics.watchdogTimeoutMs} ms` : '3000 ms';
-    const staticHoldLabel = staticHoldEnabled ? 'Ativo (Trava < 0,4 km/h)' : 'Desativado';
+    const staticHoldLabel = staticHoldEnabled ? 'Ativo (Trava < 1,2 km/h após 2,0s)' : 'Desativado';
     const modeLabel = diagnostics?.isBackgroundMode ? 'Segundo Plano Puro' : 'Primeiro Plano';
 
     const batPct = receiverBattery?.percent ?? diagnostics?.receiverBatteryPercent ?? null;

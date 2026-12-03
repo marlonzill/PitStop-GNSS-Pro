@@ -2,7 +2,8 @@ import type { GnssConstellation, GnssFixMode, GnssTelemetry, SatelliteInfo } fro
 
 const KNOTS_TO_MPS = 0.514444444;
 const MPS_TO_KMH = 3.6;
-const STATIC_HOLD_THRESHOLD_KMH = 0.4;
+const STATIC_HOLD_THRESHOLD_KMH = 1.2;
+const STATIC_HOLD_DWELL_MS = 2000;
 
 export function computeNmeaChecksum(bodyWithoutDollarOrStar: string): string {
   let xor = 0;
@@ -149,8 +150,9 @@ export class NmeaStreamParser {
   private rmcTimestamps: number[] = [];
   private byteWindow: Array<{ ts: number; bytes: number }> = [];
 
-  private staticHoldEnabled = true;
+  private staticHoldEnabled = false;
   private odometerFactor = 1.0;
+  private lowSpeedSinceMs: number | null = null;
   private stableLat: number | null = null;
   private stableLon: number | null = null;
   private stableAltMsl: number | null = null;
@@ -160,6 +162,7 @@ export class NmeaStreamParser {
     if (typeof options.staticHoldEnabled === 'boolean') {
       this.staticHoldEnabled = options.staticHoldEnabled;
       if (!this.staticHoldEnabled) {
+        this.lowSpeedSinceMs = null;
         this.telemetry.staticHoldEngaged = false;
       }
     }
@@ -174,20 +177,30 @@ export class NmeaStreamParser {
     this.activeIdsBySystem.clear();
     this.rmcTimestamps = [];
     this.byteWindow = [];
+    this.lowSpeedSinceMs = null;
     this.stableLat = null;
     this.stableLon = null;
     this.stableAltMsl = null;
     this.stableEllipsoidalAlt = null;
   }
 
-  private applyPositionWithStaticHold(lat: number, lon: number) {
-    const isBelowStaticThreshold =
-      this.staticHoldEnabled &&
-      this.stableLat !== null &&
-      this.stableLon !== null &&
-      this.telemetry.rawSpeedKmh < STATIC_HOLD_THRESHOLD_KMH;
+  private applyPositionWithStaticHold(lat: number, lon: number, nowMs: number) {
+    let engageHold = false;
+    if (this.staticHoldEnabled && this.telemetry.rawSpeedKmh < STATIC_HOLD_THRESHOLD_KMH) {
+      if (this.lowSpeedSinceMs === null) {
+        this.lowSpeedSinceMs = nowMs;
+      } else if (
+        this.stableLat !== null &&
+        this.stableLon !== null &&
+        nowMs - this.lowSpeedSinceMs >= STATIC_HOLD_DWELL_MS
+      ) {
+        engageHold = true;
+      }
+    } else {
+      this.lowSpeedSinceMs = null;
+    }
 
-    if (isBelowStaticThreshold) {
+    if (engageHold) {
       this.telemetry.latitude = this.stableLat;
       this.telemetry.longitude = this.stableLon;
       this.telemetry.speedKmh = 0;
@@ -256,7 +269,7 @@ export class NmeaStreamParser {
         const lat = parseNmeaLatLon(fields[3], fields[4]);
         const lon = parseNmeaLatLon(fields[5], fields[6]);
         if (lat !== null && lon !== null) {
-          this.applyPositionWithStaticHold(lat, lon);
+          this.applyPositionWithStaticHold(lat, lon, nowMs);
         }
 
         const course = Number.parseFloat(fields[8]);
@@ -267,18 +280,11 @@ export class NmeaStreamParser {
         }
 
         this.rmcTimestamps.push(nowMs);
-        const hzCutoff = nowMs - 2000;
-        while (this.rmcTimestamps.length > 0 && this.rmcTimestamps[0] < hzCutoff) {
+        const hzCutoff = nowMs - 1000;
+        while (this.rmcTimestamps.length > 0 && this.rmcTimestamps[0] <= hzCutoff) {
           this.rmcTimestamps.shift();
         }
-        if (this.rmcTimestamps.length >= 2) {
-          const spanSec =
-            (this.rmcTimestamps[this.rmcTimestamps.length - 1] - this.rmcTimestamps[0]) / 1000;
-          if (spanSec > 0) {
-            const rawHz = (this.rmcTimestamps.length - 1) / spanSec;
-            this.telemetry.updateRateHz = Math.min(25, Math.round(rawHz * 10) / 10);
-          }
-        }
+        this.telemetry.updateRateHz = Math.min(30, this.rmcTimestamps.length);
       }
     } else if (type === 'GGA') {
       const timeObj = parseUtcTime(fields[1]);
@@ -295,7 +301,15 @@ export class NmeaStreamParser {
       const lat = parseNmeaLatLon(fields[2], fields[3]);
       const lon = parseNmeaLatLon(fields[4], fields[5]);
       if (lat !== null && lon !== null) {
-        this.applyPositionWithStaticHold(lat, lon);
+        this.applyPositionWithStaticHold(lat, lon, nowMs);
+        if (this.telemetry.fixQuality > 0) {
+          this.rmcTimestamps.push(nowMs);
+          const hzCutoff = nowMs - 1000;
+          while (this.rmcTimestamps.length > 0 && this.rmcTimestamps[0] <= hzCutoff) {
+            this.rmcTimestamps.shift();
+          }
+          this.telemetry.updateRateHz = Math.min(30, this.rmcTimestamps.length);
+        }
       }
 
       const satsInUse = parseInt(fields[7], 10);

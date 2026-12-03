@@ -289,7 +289,7 @@ export const RallySettingsAccordion: React.FC<RallySettingsAccordionProps> = ({
                   Trava de Precisão Parado (Static Hold)
                 </div>
                 <div className="text-[11px] text-slate-400 leading-tight mt-0.5">
-                  Congela deriva abaixo de 0,4 km/h na largada
+                  Congela deriva &lt; 1,2 km/h após 2,0s parado (desligado por padrão)
                 </div>
               </div>
             </div>

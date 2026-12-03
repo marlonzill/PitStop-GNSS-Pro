@@ -303,12 +303,12 @@ public class GnssMockPlugin extends Plugin implements GnssForegroundService.Tele
 
     @PluginMethod
     public void setGnssOptions(PluginCall call) {
-        Boolean hold = call.getBoolean("staticHoldEnabled", true);
+        Boolean hold = call.getBoolean("staticHoldEnabled", false);
         Double factor = call.getDouble("odometerFactor", 1.0);
         Boolean sound = call.getBoolean("soundAlertEnabled", true);
 
         GnssForegroundService.updateLiveOptions(
-            hold != null ? hold : true,
+            hold != null ? hold : false,
             factor != null ? factor : 1.0,
             sound != null ? sound : true
         );
@@ -326,7 +326,7 @@ public class GnssMockPlugin extends Plugin implements GnssForegroundService.Tele
             return;
         }
 
-        Boolean hold = call.getBoolean("staticHoldEnabled", true);
+        Boolean hold = call.getBoolean("staticHoldEnabled", false);
         Double factor = call.getDouble("odometerFactor", 1.0);
         Boolean sound = call.getBoolean("soundAlertEnabled", true);
 
@@ -336,7 +336,7 @@ public class GnssMockPlugin extends Plugin implements GnssForegroundService.Tele
         Intent serviceIntent = new Intent(getContext(), GnssForegroundService.class);
         serviceIntent.setAction(GnssForegroundService.ACTION_START);
         serviceIntent.putExtra(GnssForegroundService.EXTRA_ADDRESS, address);
-        serviceIntent.putExtra(GnssForegroundService.EXTRA_STATIC_HOLD, hold != null ? hold : true);
+        serviceIntent.putExtra(GnssForegroundService.EXTRA_STATIC_HOLD, hold != null ? hold : false);
         serviceIntent.putExtra(GnssForegroundService.EXTRA_ODOMETER_FACTOR, factor != null ? factor : 1.0);
         serviceIntent.putExtra(GnssForegroundService.EXTRA_SOUND_ALERT, sound != null ? sound : true);
 

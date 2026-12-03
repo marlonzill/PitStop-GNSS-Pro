@@ -34,6 +34,7 @@ import androidx.core.app.NotificationCompat;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
@@ -61,7 +62,8 @@ public class GnssForegroundService extends Service {
     private static final int NOTIFICATION_ID = 1042;
     private static final UUID SPP_UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB");
     private static final double KNOTS_TO_MPS = 0.514444444;
-    private static final double STATIC_HOLD_THRESHOLD_KMH = 0.4;
+    private static final double STATIC_HOLD_THRESHOLD_KMH = 1.2;
+    private static final long STATIC_HOLD_DWELL_MS = 2000L;
 
     // Watchdog raised to 3000ms for Android 15/16 (One UI 8.5) Bluetooth micro-pause tolerance
     private static final long WATCHDOG_TIMEOUT_MS = 3000L;
@@ -179,6 +181,9 @@ public class GnssForegroundService extends Service {
         GnssForegroundService svc = activeInstance;
         if (svc != null) {
             svc.staticHoldEnabled = staticHold;
+            if (!staticHold) {
+                svc.lowSpeedSinceMs = 0L;
+            }
             svc.odometerFactor = odometerFactor;
             svc.soundAlertEnabled = soundAlert;
         }
@@ -214,7 +219,7 @@ public class GnssForegroundService extends Service {
 
     public static BlackboxSnapshot getBlackboxSnapshot() {
         long now = System.currentTimeMillis();
-        long cutoff = now - 2000L;
+        long cutoff = now - 1000L;
         double rxHz;
         double injectHz;
         long maxGap;
@@ -226,10 +231,10 @@ public class GnssForegroundService extends Service {
         List<BlackboxEvent> eventsCopy;
 
         synchronized (BLACKBOX_LOCK) {
-            while (!rxTimestamps.isEmpty() && rxTimestamps.peekFirst() < cutoff) {
+            while (!rxTimestamps.isEmpty() && rxTimestamps.peekFirst() <= cutoff) {
                 rxTimestamps.removeFirst();
             }
-            while (!injectTimestamps.isEmpty() && injectTimestamps.peekFirst() < cutoff) {
+            while (!injectTimestamps.isEmpty() && injectTimestamps.peekFirst() <= cutoff) {
                 injectTimestamps.removeFirst();
             }
             rxHz = computeRateHz(rxTimestamps);
@@ -265,17 +270,12 @@ public class GnssForegroundService extends Service {
     }
 
     private static double computeRateHz(ArrayDeque<Long> stamps) {
-        if (stamps.size() < 2) return stamps.size() == 1 ? 1.0 : 0.0;
-        long first = stamps.peekFirst();
-        long last = stamps.peekLast();
-        double spanSec = (last - first) / 1000.0;
-        if (spanSec <= 0.05) return stamps.size();
-        double hz = (stamps.size() - 1) / spanSec;
-        return Math.round(hz * 10.0) / 10.0;
+        // Exact frequency of position sentences processed/injected in the last 1000 ms (decoupled from UI)
+        return (double) stamps.size();
     }
 
     private static void recordRxPacket(long nowMs) {
-        long cutoff = nowMs - 2000L;
+        long cutoff = nowMs - 1000L;
         synchronized (BLACKBOX_LOCK) {
             if (prevPositionPacketMs > 0L) {
                 long gap = nowMs - prevPositionPacketMs;
@@ -285,17 +285,17 @@ public class GnssForegroundService extends Service {
             }
             prevPositionPacketMs = nowMs;
             rxTimestamps.addLast(nowMs);
-            while (!rxTimestamps.isEmpty() && rxTimestamps.peekFirst() < cutoff) {
+            while (!rxTimestamps.isEmpty() && rxTimestamps.peekFirst() <= cutoff) {
                 rxTimestamps.removeFirst();
             }
         }
     }
 
     private static void recordInjectPacket(long nowMs) {
-        long cutoff = nowMs - 2000L;
+        long cutoff = nowMs - 1000L;
         synchronized (BLACKBOX_LOCK) {
             injectTimestamps.addLast(nowMs);
-            while (!injectTimestamps.isEmpty() && injectTimestamps.peekFirst() < cutoff) {
+            while (!injectTimestamps.isEmpty() && injectTimestamps.peekFirst() <= cutoff) {
                 injectTimestamps.removeFirst();
             }
         }
@@ -330,10 +330,11 @@ public class GnssForegroundService extends Service {
     private volatile double lastVdop = 1.2;
     private volatile int lastFixQuality = 0;
 
-    private volatile boolean staticHoldEnabled = true;
+    private volatile boolean staticHoldEnabled = false;
     private volatile double odometerFactor = 1.0;
     private volatile boolean soundAlertEnabled = true;
     private volatile boolean hasStableFix = false;
+    private volatile long lowSpeedSinceMs = 0L;
     private volatile double stableLat = Double.NaN;
     private volatile double stableLon = Double.NaN;
     private volatile double stableEllipsoidalAlt = 0.0;
@@ -370,7 +371,7 @@ public class GnssForegroundService extends Service {
 
         if (ACTION_START.equals(action)) {
             String address = intent.getStringExtra(EXTRA_ADDRESS);
-            staticHoldEnabled = intent.getBooleanExtra(EXTRA_STATIC_HOLD, true);
+            staticHoldEnabled = intent.getBooleanExtra(EXTRA_STATIC_HOLD, false);
             odometerFactor = intent.getDoubleExtra(EXTRA_ODOMETER_FACTOR, 1.0);
             soundAlertEnabled = intent.getBooleanExtra(EXTRA_SOUND_ALERT, true);
 
@@ -538,8 +539,19 @@ public class GnssForegroundService extends Service {
         BluetoothDevice device = adapter.getRemoteDevice(address);
         btSocket = connectWithFallbacks(device);
 
+        // Force 10 Hz NMEA output rate immediately upon opening SPP OutputStream
+        try {
+            OutputStream rawOut = btSocket.getOutputStream();
+            rawOut.write("$PMTK220,100*2F\r\n".getBytes(StandardCharsets.US_ASCII));
+            rawOut.flush();
+            logBlackboxEvent("CONNECT", "Comando 10 Hz ($PMTK220,100*2F) enviado via Bluetooth SPP.");
+        } catch (Exception cmdErr) {
+            logBlackboxEvent("FALLBACK", "Aviso ao enviar comando 10 Hz: " + cmdErr.getMessage());
+        }
+
         enableMockProviders();
         hasStableFix = false;
+        lowSpeedSinceMs = 0L;
         synchronized (BLACKBOX_LOCK) {
             prevPositionPacketMs = 0L;
         }
@@ -846,6 +858,7 @@ public class GnssForegroundService extends Service {
                 } catch (NumberFormatException ignored) {}
             }
             if (lastFixQuality > 0) {
+                recordRxPacket(nowMs);
                 double lat = parseCoord(parts[2], parts[3]);
                 double lon = parseCoord(parts[4], parts[5]);
                 if (!Double.isNaN(lat) && !Double.isNaN(lon)) {
@@ -1161,7 +1174,18 @@ public class GnssForegroundService extends Service {
         double injectAlt;
         double injectSpeedMps;
 
-        if (staticHoldEnabled && hasStableFix && speedKmh < STATIC_HOLD_THRESHOLD_KMH) {
+        boolean engageStaticHold = false;
+        if (staticHoldEnabled && speedKmh < STATIC_HOLD_THRESHOLD_KMH) {
+            if (lowSpeedSinceMs == 0L) {
+                lowSpeedSinceMs = nowMs;
+            } else if (hasStableFix && (nowMs - lowSpeedSinceMs) >= STATIC_HOLD_DWELL_MS) {
+                engageStaticHold = true;
+            }
+        } else {
+            lowSpeedSinceMs = 0L;
+        }
+
+        if (engageStaticHold) {
             injectLat = stableLat;
             injectLon = stableLon;
             injectAlt = stableEllipsoidalAlt;

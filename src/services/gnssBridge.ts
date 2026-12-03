@@ -235,18 +235,11 @@ class GnssBridgeService {
     }
 
     const now = Date.now();
-    const cutoff = now - 2000;
-    while (this.simRxTimestamps.length > 0 && this.simRxTimestamps[0] < cutoff) {
+    const cutoff = now - 1000;
+    while (this.simRxTimestamps.length > 0 && this.simRxTimestamps[0] <= cutoff) {
       this.simRxTimestamps.shift();
     }
-    let rxHz = 0;
-    if (this.simRxTimestamps.length >= 2) {
-      const span =
-        (this.simRxTimestamps[this.simRxTimestamps.length - 1] - this.simRxTimestamps[0]) / 1000;
-      if (span > 0.05) {
-        rxHz = Math.round(((this.simRxTimestamps.length - 1) / span) * 10) / 10;
-      }
-    }
+    const rxHz = this.simRxTimestamps.length;
 
     const info = detectBrowserPlatform();
     return {
@@ -391,7 +384,7 @@ class GnssBridgeService {
     if (this.isNativeAndroid()) {
       return await NativeGnssMock.connectDevice({
         address,
-        staticHoldEnabled: options?.staticHoldEnabled ?? true,
+        staticHoldEnabled: options?.staticHoldEnabled ?? false,
         odometerFactor: options?.odometerFactor ?? 1.0,
         soundAlertEnabled: options?.soundAlertEnabled ?? true,
       });
@@ -539,9 +532,10 @@ class GnssBridgeService {
       }
     }
     this.simPrevRxAt = nowMs;
-    this.simRxTimestamps.push(nowMs);
-    const cutoff = nowMs - 2000;
-    while (this.simRxTimestamps.length > 0 && this.simRxTimestamps[0] < cutoff) {
+    // Simulator emits 2 position sentences per 100ms epoch (GNRMC + GNGGA)
+    this.simRxTimestamps.push(nowMs, nowMs);
+    const cutoff = nowMs - 1000;
+    while (this.simRxTimestamps.length > 0 && this.simRxTimestamps[0] <= cutoff) {
       this.simRxTimestamps.shift();
     }
 

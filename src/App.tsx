@@ -49,7 +49,7 @@ const WATCHDOG_ALARM_MS = 3000;
 const STORAGE_LAST_DEVICE = 'pitstop_last_device_address';
 const STORAGE_AUTO_CONNECT = 'pitstop_auto_connect';
 const STORAGE_SOUND_ALERT = 'pitstop_sound_alert';
-const STORAGE_STATIC_HOLD = 'pitstop_static_hold';
+const STORAGE_STATIC_HOLD = 'pitstop_static_hold_v2';
 const STORAGE_ODOMETER_FACTOR = 'pitstop_odometer_factor';
 
 function readBoolStorage(key: string, fallback: boolean): boolean {
@@ -98,7 +98,7 @@ export default function App() {
     readBoolStorage(STORAGE_SOUND_ALERT, true)
   );
   const [staticHoldEnabled, setStaticHoldEnabled] = useState<boolean>(() =>
-    readBoolStorage(STORAGE_STATIC_HOLD, true)
+    readBoolStorage(STORAGE_STATIC_HOLD, false)
   );
   const [odometerFactor, setOdometerFactor] = useState<number>(() =>
     readNumStorage(STORAGE_ODOMETER_FACTOR, 1.0)
@@ -591,11 +591,19 @@ export default function App() {
     }
   }, [isStreamLocked, effectiveBattery?.isLow, soundAlertEnabled]);
 
+  // Authoritative frequency from Java LocationManager ($GPGGA/$GNGGA/$GPRMC/$GNRMC) decoupled from 500ms UI
+  const telemetryWithRealHz = useMemo<GnssTelemetry>(() => {
+    const javaHz = diagnostics?.androidInjectHz ?? 0;
+    const realHz = isStreamLocked && javaHz > 0 ? javaHz : telemetry.updateRateHz;
+    if (realHz === telemetry.updateRateHz) return telemetry;
+    return { ...telemetry, updateRateHz: realHz };
+  }, [diagnostics?.androidInjectHz, isStreamLocked, telemetry]);
+
   return (
     <div className="min-h-screen flex flex-col bg-[#0B0F17] text-slate-100">
-      {/* Sticky Compact Top Header (48px) */}
-      <header className="sticky top-0 z-30 h-12 bg-black/95 backdrop-blur-md border-b border-slate-800/80 px-4 sm:px-6">
-        <div className="max-w-7xl mx-auto h-full flex items-center justify-between gap-4 sm:gap-8">
+      {/* Sticky Compact Top Header with Android Safe-Area Top Inset */}
+      <header className="sticky top-0 z-30 pt-safe-header pb-2 bg-black/95 backdrop-blur-md border-b border-slate-800/80 px-4 sm:px-6">
+        <div className="max-w-7xl mx-auto min-h-[44px] flex items-center justify-between gap-4 sm:gap-8">
           <a
             href="#top"
             onClick={(e) => {
@@ -644,7 +652,7 @@ export default function App() {
               {connectionState === 'reconnecting'
                 ? '● Reconectando'
                 : connectionState === 'connected'
-                  ? `● ${telemetry.updateRateHz > 0 ? telemetry.updateRateHz.toFixed(1) : '10.0'} Hz`
+                  ? `● ${telemetryWithRealHz.updateRateHz > 0 ? telemetryWithRealHz.updateRateHz.toFixed(1) : '10.0'} Hz`
                   : '○ GPS Interno'}
             </span>
 
@@ -699,9 +707,9 @@ export default function App() {
       </header>
 
       {/* Main Rally Cockpit Content (No giant top clutter banner) */}
-      <main id="top" className="flex-1 w-full max-w-7xl mx-auto px-3.5 sm:px-6 pt-3.5 pb-24 md:pb-8 space-y-3.5">
+      <main id="top" className="flex-1 w-full max-w-7xl mx-auto px-3.5 sm:px-6 pt-3.5 pb-safe-main space-y-3.5">
         {/* Prominent Color-Coded Live Status Card */}
-        <LiveStatusCard connectionState={connectionState} telemetry={telemetry} />
+        <LiveStatusCard connectionState={connectionState} telemetry={telemetryWithRealHz} />
 
         {/* Cockpit Workspace */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
@@ -774,7 +782,7 @@ export default function App() {
                 </div>
 
                 {/* Giant Speedometer + Coords + Altitude + Satellites */}
-                <GnssStatusTab telemetry={telemetry} />
+                <GnssStatusTab telemetry={telemetryWithRealHz} />
 
                 {/* Mobile Collapsible Settings & Android Diagnostics + Blackbox */}
                 <div className="lg:hidden space-y-3">
@@ -847,12 +855,12 @@ export default function App() {
         </footer>
       </main>
 
-      {/* Mobile Bottom 3-Tab Bar (60px, Thumb Zone) */}
+      {/* Mobile Bottom 3-Tab Bar with Android System Navigation Safe Area */}
       <nav
         aria-label="Abas do Painel GNSS"
-        className="fixed bottom-0 left-0 right-0 z-40 md:hidden h-[60px] bg-[#0B0F17]/95 backdrop-blur-md border-t border-slate-800 pb-safe"
+        className="fixed bottom-0 left-0 right-0 z-40 md:hidden bg-[#0B0F17]/95 backdrop-blur-md border-t border-slate-800 pb-safe"
       >
-        <div className="grid grid-cols-3 h-full">
+        <div className="grid grid-cols-3 h-[56px]">
           {navItems.map((item) => {
             const isActive = activeTab === item.id;
             return (
