@@ -98,26 +98,26 @@ export const PrimaryConnectButton: React.FC<PrimaryConnectButtonProps> = ({
       type="button"
       disabled={isConnecting || (!isConnected && !hasSelectedDevice)}
       onClick={onConnectToggle}
-      className={`w-full min-h-[56px] h-14 px-5 rounded-2xl font-display text-base sm:text-lg font-bold tracking-wider uppercase transition-all flex items-center justify-center gap-2.5 cursor-pointer disabled:opacity-50 active:scale-[0.99] ${
+      className={`w-full min-h-[56px] h-14 px-4 rounded-2xl font-display font-bold tracking-wide uppercase transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 active:scale-[0.99] whitespace-nowrap ${
         isConnected
-          ? 'bg-[#0B0F17] border-2 border-[#DC2626] text-white hover:bg-[#DC2626]/15'
-          : 'bg-[#DC2626] hover:bg-[#B91C1C] text-white shadow-xl shadow-[#DC2626]/25'
+          ? 'bg-[#0B0F17] border-2 border-[#DC2626] text-white hover:bg-[#DC2626]/15 text-xs sm:text-sm'
+          : 'bg-[#DC2626] hover:bg-[#B91C1C] text-white shadow-xl shadow-[#DC2626]/25 text-sm sm:text-base'
       }`}
     >
       {isConnecting ? (
         <>
-          <RefreshCw className="w-5 h-5 animate-spin" />
-          CONECTANDO...
+          <RefreshCw className="w-5 h-5 animate-spin shrink-0" />
+          <span>CONECTANDO...</span>
         </>
       ) : isConnected ? (
         <>
-          <BluetoothConnected className="w-5 h-5 text-[#EF4444]" />
-          DESCONECTAR
+          <BluetoothConnected className="w-4 h-4 sm:w-5 sm:h-5 text-[#EF4444] shrink-0" />
+          <span>DESCONECTAR (VOLTAR GPS INTERNO)</span>
         </>
       ) : (
         <>
-          <Bluetooth className="w-5 h-5" />
-          CONECTAR &amp; ASSUMIR GPS
+          <Bluetooth className="w-5 h-5 shrink-0" />
+          <span>CONECTAR &amp; ASSUMIR GPS</span>
         </>
       )}
     </button>
@@ -306,37 +306,55 @@ export const RallySettingsAccordion: React.FC<RallySettingsAccordionProps> = ({
             </div>
           </button>
 
-          {/* Odometer Calibration Factor */}
-          <div className="px-3.5 py-2.5 rounded-xl bg-[#0B0F17] border border-slate-800 flex items-center justify-between gap-3">
+          {/* Odometer Calibration Factor with - / + 0.001 Steppers and 3-decimal formatting */}
+          <div className="px-3.5 py-2.5 rounded-xl bg-[#0B0F17] border border-slate-800 flex items-center justify-between gap-2">
             <div className="min-w-0">
               <div className="text-xs font-semibold text-slate-200">
                 Aferição do Odômetro
               </div>
-              <div className="text-[11px] text-slate-400">Fator multiplicador (padrão 1.000)</div>
+              <div className="text-[11px] text-slate-400">Ajuste fino (±0.001)</div>
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
-              <input
-                type="number"
-                step="0.001"
-                min="0.900"
-                max="1.100"
-                value={odometerFactor}
-                onChange={(e) => {
-                  const parsed = Number.parseFloat(e.target.value);
-                  if (!Number.isNaN(parsed)) {
-                    onChangeOdometerFactor(Math.max(0.8, Math.min(1.2, parsed)));
-                  }
-                }}
-                aria-label="Fator de aferição do odômetro"
-                className="w-20 min-h-[36px] px-2 py-1 rounded-lg bg-[#111827] border border-slate-700 text-right font-mono text-xs font-semibold text-white tabular-nums focus:outline-none focus:border-[#DC2626]"
-              />
-              {odometerFactor !== 1.0 && (
+              <button
+                type="button"
+                aria-label="Diminuir fator do odômetro em 0.001"
+                onClick={() =>
+                  onChangeOdometerFactor(
+                    Math.max(0.8, Math.round((odometerFactor - 0.001) * 1000) / 1000)
+                  )
+                }
+                className="min-h-[38px] min-w-[38px] rounded-lg bg-[#111827] border border-slate-700 hover:border-[#DC2626] text-base font-bold text-white flex items-center justify-center transition-colors cursor-pointer active:scale-95"
+              >
+                -
+              </button>
+
+              <span
+                aria-label="Fator atual de aferição do odômetro"
+                className="min-w-[64px] min-h-[38px] px-2 rounded-lg bg-[#111827] border border-slate-700 flex items-center justify-center font-mono text-xs font-bold text-white tabular-nums"
+              >
+                {odometerFactor.toFixed(3)}
+              </span>
+
+              <button
+                type="button"
+                aria-label="Aumentar fator do odômetro em 0.001"
+                onClick={() =>
+                  onChangeOdometerFactor(
+                    Math.min(1.2, Math.round((odometerFactor + 0.001) * 1000) / 1000)
+                  )
+                }
+                className="min-h-[38px] min-w-[38px] rounded-lg bg-[#111827] border border-slate-700 hover:border-[#DC2626] text-base font-bold text-white flex items-center justify-center transition-colors cursor-pointer active:scale-95"
+              >
+                +
+              </button>
+
+              {Math.abs(odometerFactor - 1.0) >= 0.0005 && (
                 <button
                   type="button"
                   onClick={() => onChangeOdometerFactor(1.0)}
-                  className="min-h-[36px] px-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-medium text-slate-300 cursor-pointer"
+                  className="min-h-[38px] px-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-mono font-semibold text-slate-300 cursor-pointer"
                 >
-                  1.0
+                  1.000
                 </button>
               )}
             </div>
@@ -383,8 +401,8 @@ export const RallySettingsAccordion: React.FC<RallySettingsAccordionProps> = ({
             >
               <div className="flex items-center gap-2.5 min-w-0">
                 <Wrench className="w-4 h-4 text-slate-300 shrink-0" />
-                <span className="text-xs font-semibold text-slate-200 truncate">
-                  Opções do Desenvolvedor (Local Fictício)
+                <span className="text-xs font-semibold text-slate-200">
+                  Opções do Desenvolvedor (Mock)
                 </span>
               </div>
               <span

@@ -510,8 +510,8 @@ export default function App() {
           <div className="lg:col-span-8 space-y-3.5">
             {activeTab === 'status' && (
               <>
-                {/* Mobile 1-Line Selector */}
-                <div className="lg:hidden">
+                {/* Mobile 1-Line Selector + Immediate Connect/Disconnect CTA above speedometer */}
+                <div className="lg:hidden space-y-2.5">
                   <DeviceSelectorBar
                     devices={devices}
                     selectedAddress={selectedAddress}
@@ -520,19 +520,15 @@ export default function App() {
                     isRefreshing={isRefreshing}
                     disabled={isStreamLocked}
                   />
-                </div>
-
-                {/* Giant Speedometer + Coords + Altitude + Satellites */}
-                <GnssStatusTab telemetry={telemetry} />
-
-                {/* Mobile 56px Thumb CTA directly below Speedometer panel */}
-                <div className="lg:hidden">
                   <PrimaryConnectButton
                     connectionState={connectionState}
                     hasSelectedDevice={!!selectedAddress}
                     onConnectToggle={handleConnectToggle}
                   />
                 </div>
+
+                {/* Giant Speedometer + Coords + Altitude + Satellites */}
+                <GnssStatusTab telemetry={telemetry} />
 
                 {/* Mobile Collapsible Settings & Android Diagnostics */}
                 <div className="lg:hidden">
@@ -584,7 +580,7 @@ export default function App() {
         </div>
 
         {/* Clean Signature Footer */}
-        <footer className="pt-4 border-t border-slate-800/80 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-400">
+        <footer className="pt-4 border-t border-slate-800/80 flex items-center justify-center sm:justify-start">
           <div className="flex items-center gap-3">
             <img
               src={OFFICIAL_LOGO_SRC}
@@ -592,13 +588,10 @@ export default function App() {
               className="h-8 w-auto object-contain mix-blend-lighten select-none shrink-0"
               referrerPolicy="no-referrer"
             />
-            <span className="font-medium text-slate-300">
+            <span className="font-medium text-xs text-slate-300">
               PitStop-Sports · Desenvolvido por Márlon Zill
             </span>
           </div>
-          <span className="font-mono text-[11px] text-slate-500">
-            com.pitstop.gnss · Modo Cockpit de Rally
-          </span>
         </footer>
       </main>
 
