@@ -1,6 +1,13 @@
 import { Capacitor, registerPlugin } from '@capacitor/core';
 import type { PluginListenerHandle } from '@capacitor/core';
-import type { AndroidSetupStatus, BluetoothDeviceInfo } from '../types/gnss';
+import type {
+  AndroidSetupStatus,
+  BlackboxDiagnostics,
+  BlackboxEvent,
+  BluetoothDeviceInfo,
+  ReceiverBatteryInfo,
+  ReceiverBatteryStatus,
+} from '../types/gnss';
 import { buildNmeaSentence } from '../utils/nmeaParser';
 
 export interface GnssMockOptions {
@@ -19,6 +26,15 @@ export interface GnssMockPluginInterface {
   }): Promise<{ connected: boolean; deviceName: string }>;
   disconnectDevice(): Promise<{ disconnected: boolean }>;
   setGnssOptions(options: GnssMockOptions): Promise<{ updated: boolean }>;
+  setUiVisibility(options: { visible: boolean }): Promise<{ ok: boolean }>;
+  getBlackboxDiagnostics(): Promise<BlackboxDiagnostics>;
+  getReceiverBattery(): Promise<{
+    percent: number | null;
+    status: ReceiverBatteryStatus;
+    isLow: boolean;
+    source: string;
+    temperatureC: number | null;
+  }>;
   requestPermissions(): Promise<{ bluetoothPermission: boolean; locationPermission: boolean }>;
   openDeveloperSettings(): Promise<{ opened: boolean }>;
   isMockLocationEnabled(): Promise<{ enabled: boolean }>;
@@ -31,6 +47,16 @@ export interface GnssMockPluginInterface {
   addListener(
     eventName: 'onConnectionStateChange',
     listenerFunc: (data: { state: 'connected' | 'reconnecting' | 'disconnected'; reason?: string }) => void
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'onReceiverBattery',
+    listenerFunc: (data: {
+      percent: number | null;
+      status: ReceiverBatteryStatus;
+      isLow: boolean;
+      source: string;
+      temperatureC: number | null;
+    }) => void
   ): Promise<PluginListenerHandle>;
 }
 
@@ -131,12 +157,33 @@ function toNmeaLon(lon: number): { val: string; hemi: string } {
   };
 }
 
+function formatBlackboxTimestamp(date = new Date()): string {
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mm = String(date.getMinutes()).padStart(2, '0');
+  const ss = String(date.getSeconds()).padStart(2, '0');
+  const ms = String(date.getMilliseconds()).padStart(3, '0');
+  return `${hh}:${mm}:${ss}.${ms}`;
+}
+
+function detectBrowserPlatform(): { model: string; os: string } {
+  if (typeof navigator === 'undefined') {
+    return { model: 'Web Preview', os: 'Browser' };
+  }
+  const ua = navigator.userAgent;
+  const androidMatch = ua.match(/Android\s+([0-9.]+)/i);
+  const os = androidMatch ? `Android ${androidMatch[1]} (Web Preview)` : 'Navegador Web (Simulação)';
+  const modelMatch = ua.match(/;\s*([^;)]+)\s+Build\//i);
+  const model = modelMatch ? modelMatch[1].trim() : navigator.platform || 'Desktop/Mobile Preview';
+  return { model, os };
+}
+
 class GnssBridgeService {
   private simTimer: number | null = null;
   private simListeners = new Set<(data: { sentence: string; timestamp: number }) => void>();
   private simStateListeners = new Set<
     (data: { state: 'connected' | 'reconnecting' | 'disconnected'; reason?: string }) => void
   >();
+  private simBatteryListeners = new Set<(info: ReceiverBatteryInfo) => void>();
   private simStatus: AndroidSetupStatus = {
     bluetoothPermission: true,
     locationPermission: true,
@@ -145,9 +192,94 @@ class GnssBridgeService {
     isNativeAndroid: false,
   };
   private simTick = 0;
+  private simBackground = false;
+  private simRxTimestamps: number[] = [];
+  private simPrevRxAt = 0;
+  private simMaxGapMs = 0;
+  private simDroppedPackets = 0;
+  private simEvents: BlackboxEvent[] = [];
+  private simBattery: ReceiverBatteryInfo = {
+    percent: null,
+    status: 'unknown',
+    isLow: false,
+    source: '',
+    temperatureC: null,
+    updatedAtMs: 0,
+  };
 
   isNativeAndroid(): boolean {
     return Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
+  }
+
+  private pushSimEvent(type: string, message: string) {
+    this.simEvents = [
+      { timestamp: formatBlackboxTimestamp(), type, message },
+      ...this.simEvents,
+    ].slice(0, 100);
+  }
+
+  async setUiVisibility(visible: boolean): Promise<void> {
+    this.simBackground = !visible;
+    if (this.isNativeAndroid()) {
+      try {
+        await NativeGnssMock.setUiVisibility({ visible });
+      } catch {
+        // Ignore if plugin isn't ready
+      }
+    }
+  }
+
+  async getBlackboxDiagnostics(): Promise<BlackboxDiagnostics> {
+    if (this.isNativeAndroid()) {
+      return await NativeGnssMock.getBlackboxDiagnostics();
+    }
+
+    const now = Date.now();
+    const cutoff = now - 2000;
+    while (this.simRxTimestamps.length > 0 && this.simRxTimestamps[0] < cutoff) {
+      this.simRxTimestamps.shift();
+    }
+    let rxHz = 0;
+    if (this.simRxTimestamps.length >= 2) {
+      const span =
+        (this.simRxTimestamps[this.simRxTimestamps.length - 1] - this.simRxTimestamps[0]) / 1000;
+      if (span > 0.05) {
+        rxHz = Math.round(((this.simRxTimestamps.length - 1) / span) * 10) / 10;
+      }
+    }
+
+    const info = detectBrowserPlatform();
+    return {
+      deviceModel: info.model,
+      androidVersion: info.os,
+      garminRxHz: rxHz,
+      androidInjectHz: rxHz,
+      maxPacketGapMs: this.simMaxGapMs,
+      droppedPackets: this.simDroppedPackets,
+      watchdogTimeoutMs: 3000,
+      isBackgroundMode: this.simBackground,
+      receiverBatteryPercent: this.simBattery.percent,
+      receiverBatteryStatus: this.simBattery.status,
+      receiverBatteryLow: this.simBattery.isLow,
+      receiverBatterySource: this.simBattery.source,
+      receiverTempC: this.simBattery.temperatureC,
+      events: [...this.simEvents],
+    };
+  }
+
+  async getReceiverBattery(): Promise<ReceiverBatteryInfo> {
+    if (this.isNativeAndroid()) {
+      const res = await NativeGnssMock.getReceiverBattery();
+      return {
+        percent: res.percent ?? null,
+        status: res.status || 'unknown',
+        isLow: Boolean(res.isLow),
+        source: res.source || '',
+        temperatureC: res.temperatureC ?? null,
+        updatedAtMs: Date.now(),
+      };
+    }
+    return { ...this.simBattery };
   }
 
   async getSetupStatus(): Promise<AndroidSetupStatus> {
@@ -265,6 +397,34 @@ class GnssBridgeService {
       });
     }
     const dev = SIMULATED_DEVICES.find((d) => d.address === address) || SIMULATED_DEVICES[0];
+    this.simRxTimestamps = [];
+    this.simPrevRxAt = 0;
+    this.simMaxGapMs = 0;
+    this.simDroppedPackets = 0;
+    this.simEvents = [];
+    this.simBattery = {
+      percent: dev.deviceType === 'garmin' ? 85 : null,
+      status: 'ok',
+      isLow: false,
+      source: dev.deviceType === 'garmin' ? 'BT Battery / $PGRMT' : '$PGRMT',
+      temperatureC: 31,
+      updatedAtMs: Date.now(),
+    };
+    this.pushSimEvent(
+      'CONNECT',
+      `Simulador conectado a ${dev.name} (${dev.address}) · Watchdog 3000ms.`
+    );
+    if (this.simBattery.percent !== null) {
+      this.pushSimEvent(
+        'BATTERY',
+        `Nível de bateria do receptor: ${this.simBattery.percent}% (${this.simBattery.source}).`
+      );
+    }
+    if (!this.simBackground) {
+      for (const cb of this.simBatteryListeners) {
+        cb({ ...this.simBattery });
+      }
+    }
     this.startSimulator(dev.maxRateHz || 10);
     return { connected: true, deviceName: dev.name };
   }
@@ -274,6 +434,15 @@ class GnssBridgeService {
       return await NativeGnssMock.disconnectDevice();
     }
     this.stopSimulator();
+    this.simBattery = {
+      percent: null,
+      status: 'unknown',
+      isLow: false,
+      source: '',
+      temperatureC: null,
+      updatedAtMs: 0,
+    };
+    this.pushSimEvent('DISCONNECT', 'Desconectado. GPS interno restaurado.');
     return { disconnected: true };
   }
 
@@ -307,7 +476,32 @@ class GnssBridgeService {
     };
   }
 
+  async addReceiverBatteryListener(
+    callback: (info: ReceiverBatteryInfo) => void
+  ): Promise<() => Promise<void>> {
+    if (this.isNativeAndroid()) {
+      const handle = await NativeGnssMock.addListener('onReceiverBattery', (data) => {
+        callback({
+          percent: data.percent ?? null,
+          status: data.status || 'unknown',
+          isLow: Boolean(data.isLow),
+          source: data.source || '',
+          temperatureC: data.temperatureC ?? null,
+          updatedAtMs: Date.now(),
+        });
+      });
+      return async () => {
+        await handle.remove();
+      };
+    }
+    this.simBatteryListeners.add(callback);
+    return async () => {
+      this.simBatteryListeners.delete(callback);
+    };
+  }
+
   private emitSimSentence(sentence: string, timestamp: number) {
+    if (this.simBackground) return;
     for (const cb of this.simListeners) {
       cb({ sentence, timestamp });
     }
@@ -337,10 +531,21 @@ class GnssBridgeService {
   private emitSimulatedTick(includeGsvGsa: boolean) {
     const now = new Date();
     const nowMs = now.getTime();
-    const t = this.simTick * 0.1;
 
-    // First 2.5 seconds simulate standing at the rally start gate (< 0.4 km/h with micro GNSS drift)
-    // so Static Hold engages automatically, then accelerates onto the tarmac stage.
+    if (this.simPrevRxAt > 0) {
+      const gap = nowMs - this.simPrevRxAt;
+      if (gap > this.simMaxGapMs) {
+        this.simMaxGapMs = gap;
+      }
+    }
+    this.simPrevRxAt = nowMs;
+    this.simRxTimestamps.push(nowMs);
+    const cutoff = nowMs - 2000;
+    while (this.simRxTimestamps.length > 0 && this.simRxTimestamps[0] < cutoff) {
+      this.simRxTimestamps.shift();
+    }
+
+    const t = this.simTick * 0.1;
     const isStartGate = t < 2.5;
     const activeTime = isStartGate ? 0 : t - 2.5;
     const angle = activeTime * 0.16;
@@ -429,6 +634,10 @@ class GnssBridgeService {
         'GL',
         SIM_CONSTELLATION.filter((s) => s.sys === 'GL')
       );
+
+      // Garmin proprietary sensor status ($PGRMT) including battery/RTC power 'R' and board temperature
+      const pgrmt = buildNmeaSentence('PGRMT,GLO2 2.90,P,P,R,R,P,C,31,R');
+      this.emitSimSentence(pgrmt, nowMs);
     }
   }
 }

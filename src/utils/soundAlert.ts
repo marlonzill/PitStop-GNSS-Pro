@@ -65,3 +65,49 @@ export function playSignalLossAlarm(): void {
     // Ignore audio errors
   }
 }
+
+let lastLowBatteryAlertAtMs = 0;
+const LOW_BATTERY_ALERT_COOLDOWN_MS = 60_000;
+
+export function resetLowBatteryAlertCooldown(): void {
+  lastLowBatteryAlertAtMs = 0;
+}
+
+export function playLowBatteryAlert(): void {
+  const now = Date.now();
+  if (now - lastLowBatteryAlertAtMs < LOW_BATTERY_ALERT_COOLDOWN_MS) return;
+  lastLowBatteryAlertAtMs = now;
+
+  try {
+    const ctx = getAudioContext();
+    if (!ctx) return;
+    if (ctx.state === 'suspended') {
+      ctx.resume().catch(() => {});
+    }
+
+    const t0 = ctx.currentTime;
+    const scheduleGentleTone = (startTime: number, duration: number, freq: number) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(freq, startTime);
+
+      gain.gain.setValueAtTime(0.001, startTime);
+      gain.gain.exponentialRampToValueAtTime(0.14, startTime + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.001, startTime + duration);
+
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+
+      osc.start(startTime);
+      osc.stop(startTime + duration + 0.01);
+    };
+
+    // Discrete reminder chime to plug in 12V car charger
+    scheduleGentleTone(t0, 0.12, 587.33);
+    scheduleGentleTone(t0 + 0.15, 0.16, 440.0);
+  } catch {
+    // Ignore audio errors
+  }
+}

@@ -1,5 +1,15 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Gauge, Satellite, Terminal } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  Battery,
+  BatteryFull,
+  BatteryLow,
+  BatteryMedium,
+  Gauge,
+  Satellite,
+  Terminal,
+} from 'lucide-react';
+import { BlackboxDiagnosticsPanel } from './components/BlackboxDiagnosticsPanel';
 import {
   DeviceSelectorBar,
   PrimaryConnectButton,
@@ -14,19 +24,28 @@ import { gnssBridge } from './services/gnssBridge';
 import type {
   ActiveTab,
   AndroidSetupStatus,
+  BlackboxDiagnostics,
   BluetoothDeviceInfo,
   ConnectionState,
   GnssTelemetry,
   NmeaLogEntry,
+  ReceiverBatteryInfo,
   SatelliteInfo,
 } from './types/gnss';
 import { createInitialTelemetry, NmeaStreamParser } from './utils/nmeaParser';
-import { playSignalLossAlarm, unlockAudioContext } from './utils/soundAlert';
+import {
+  playLowBatteryAlert,
+  playSignalLossAlarm,
+  resetLowBatteryAlertCooldown,
+  unlockAudioContext,
+} from './utils/soundAlert';
 
 const OFFICIAL_LOGO_SRC =
   '/assets/aistudio/seedream-5.0-flash_Using_the_exact_layout_metallic_chrome_and_crimson_red_typography_style_and_pure-0_fdd5a4e6.jpg';
 
 const MAX_TERMINAL_LOGS = 250;
+const UI_THROTTLE_MS = 500;
+const WATCHDOG_ALARM_MS = 3000;
 const STORAGE_LAST_DEVICE = 'pitstop_last_device_address';
 const STORAGE_AUTO_CONNECT = 'pitstop_auto_connect';
 const STORAGE_SOUND_ALERT = 'pitstop_sound_alert';
@@ -97,12 +116,17 @@ export default function App() {
   const [telemetry, setTelemetry] = useState<GnssTelemetry>(() => createInitialTelemetry());
   const [satellites, setSatellites] = useState<SatelliteInfo[]>([]);
   const [nmeaLogs, setNmeaLogs] = useState<NmeaLogEntry[]>([]);
+  const [diagnostics, setDiagnostics] = useState<BlackboxDiagnostics | null>(null);
+  const [btBattery, setBtBattery] = useState<ReceiverBatteryInfo | null>(null);
   const [isTerminalPaused, setIsTerminalPaused] = useState(false);
 
   const parserRef = useRef<NmeaStreamParser>(new NmeaStreamParser());
   const logSeqRef = useRef(0);
   const pausedRef = useRef(false);
   pausedRef.current = isTerminalPaused;
+
+  const pendingUiRef = useRef<{ telemetry: GnssTelemetry; satellites: SatelliteInfo[] } | null>(null);
+  const pendingLogsRef = useRef<NmeaLogEntry[]>([]);
 
   const autoConnectRanRef = useRef(false);
   const lastPacketAtRef = useRef<number>(0);
@@ -112,6 +136,15 @@ export default function App() {
 
   const soundAlertRef = useRef(soundAlertEnabled);
   soundAlertRef.current = soundAlertEnabled;
+
+  const refreshDiagnostics = useCallback(async () => {
+    try {
+      const diag = await gnssBridge.getBlackboxDiagnostics();
+      setDiagnostics(diag);
+    } catch {
+      // Ignore bridge errors when plugin isn't active
+    }
+  }, []);
 
   // Persist rally cockpit settings in localStorage
   useEffect(() => {
@@ -157,6 +190,15 @@ export default function App() {
           setConnectionState('connected');
           lastPacketAtRef.current = Date.now();
           setFeedbackMsg(`Conectado a ${res.deviceName}. Foreground Service 10 Hz ativo.`);
+          gnssBridge
+            .getReceiverBattery()
+            .then((info) => {
+              if (info.status !== 'unknown' || info.percent !== null) {
+                setBtBattery(info);
+              }
+            })
+            .catch(() => {});
+          refreshDiagnostics();
         } else {
           setConnectionState('disconnected');
           setFeedbackMsg('Não foi possível conectar ao receptor Bluetooth.');
@@ -166,7 +208,7 @@ export default function App() {
         setFeedbackMsg('Erro de conexão SPP. Verifique se o receptor está ligado e pareado.');
       }
     },
-    [staticHoldEnabled, odometerFactor, soundAlertEnabled]
+    [staticHoldEnabled, odometerFactor, soundAlertEnabled, refreshDiagnostics]
   );
 
   const loadInitialState = useCallback(async () => {
@@ -203,12 +245,52 @@ export default function App() {
 
   useEffect(() => {
     loadInitialState();
-  }, [loadInitialState]);
+    refreshDiagnostics();
+  }, [loadInitialState, refreshDiagnostics]);
 
-  // NMEA stream + Native Watchdog listener
+  // Pure Background Mode: notify native plugin immediately on WebView visibilitychange
+  useEffect(() => {
+    const syncVisibility = () => {
+      const visible = typeof document === 'undefined' ? true : !document.hidden;
+      gnssBridge.setUiVisibility(visible);
+      if (visible) {
+        if (pendingUiRef.current) {
+          setTelemetry(pendingUiRef.current.telemetry);
+          setSatellites(pendingUiRef.current.satellites);
+          pendingUiRef.current = null;
+        }
+        if (pendingLogsRef.current.length > 0) {
+          const batch = pendingLogsRef.current;
+          pendingLogsRef.current = [];
+          setNmeaLogs((prev) => {
+            const next = [...batch, ...prev];
+            return next.length > MAX_TERMINAL_LOGS ? next.slice(0, MAX_TERMINAL_LOGS) : next;
+          });
+        }
+        gnssBridge
+          .getReceiverBattery()
+          .then((info) => {
+            if (info.status !== 'unknown' || info.percent !== null) {
+              setBtBattery(info);
+            }
+          })
+          .catch(() => {});
+        refreshDiagnostics();
+      }
+    };
+
+    syncVisibility();
+    document.addEventListener('visibilitychange', syncVisibility);
+    return () => {
+      document.removeEventListener('visibilitychange', syncVisibility);
+    };
+  }, [refreshDiagnostics]);
+
+  // NMEA stream + Native Watchdog + Bluetooth Battery listener (parsed immediately, UI buffered to 500ms / 2 Hz)
   useEffect(() => {
     let cleanupNmea: (() => Promise<void>) | null = null;
     let cleanupConn: (() => Promise<void>) | null = null;
+    let cleanupBat: (() => Promise<void>) | null = null;
     let active = true;
 
     gnssBridge
@@ -223,8 +305,19 @@ export default function App() {
           playSignalLossAlarm();
         }
 
-        setTelemetry(parsed.telemetry);
-        setSatellites(parsed.satellites);
+        if (parsed.telemetry.receiverBatteryLow && soundAlertRef.current) {
+          playLowBatteryAlert();
+        }
+
+        // Skip React UI buffering entirely if app is in background
+        if (typeof document !== 'undefined' && document.hidden) {
+          return;
+        }
+
+        pendingUiRef.current = {
+          telemetry: parsed.telemetry,
+          satellites: parsed.satellites,
+        };
 
         if (!pausedRef.current) {
           logSeqRef.current += 1;
@@ -241,10 +334,10 @@ export default function App() {
             talker: parsed.talker,
             type: parsed.type,
           };
-          setNmeaLogs((prev) => {
-            const next = [entry, ...prev];
-            return next.length > MAX_TERMINAL_LOGS ? next.slice(0, MAX_TERMINAL_LOGS) : next;
-          });
+          pendingLogsRef.current.unshift(entry);
+          if (pendingLogsRef.current.length > MAX_TERMINAL_LOGS) {
+            pendingLogsRef.current.length = MAX_TERMINAL_LOGS;
+          }
         }
       })
       .then((unsub) => {
@@ -257,7 +350,7 @@ export default function App() {
         if (!active) return;
         setConnectionState(state);
         if (state === 'reconnecting') {
-          setFeedbackMsg('Watchdog 500ms: perda de fluxo detectada. Reconectando automaticamente...');
+          setFeedbackMsg('Watchdog 3000ms: perda de fluxo detectada. Reconectando automaticamente...');
           if (soundAlertRef.current) {
             playSignalLossAlarm();
           }
@@ -265,31 +358,72 @@ export default function App() {
           lastPacketAtRef.current = Date.now();
           setFeedbackMsg('Fluxo 10 Hz restabelecido com sucesso.');
         }
+        refreshDiagnostics();
       })
       .then((unsub) => {
         if (!active) unsub();
         else cleanupConn = unsub;
       });
 
+    gnssBridge
+      .addReceiverBatteryListener((info) => {
+        if (!active) return;
+        if (info.isLow && soundAlertRef.current) {
+          playLowBatteryAlert();
+        }
+        if (typeof document !== 'undefined' && document.hidden) return;
+        setBtBattery(info);
+      })
+      .then((unsub) => {
+        if (!active) unsub();
+        else cleanupBat = unsub;
+      });
+
     return () => {
       active = false;
       if (cleanupNmea) cleanupNmea();
       if (cleanupConn) cleanupConn();
+      if (cleanupBat) cleanupBat();
     };
-  }, []);
+  }, [refreshDiagnostics]);
 
-  // Web/UI Safety Alarm Watchdog (> 1.5s NMEA outage while connected)
+  // Foreground 500ms (2 Hz) UI Refresh Loop + Blackbox Polling + 3000ms Safety Alarm
   useEffect(() => {
-    if (connectionState !== 'connected' && connectionState !== 'reconnecting') return;
     const timer = window.setInterval(() => {
-      if (!soundAlertRef.current) return;
-      const elapsed = Date.now() - lastPacketAtRef.current;
-      if (lastPacketAtRef.current > 0 && elapsed > 1500) {
-        playSignalLossAlarm();
+      const hidden = typeof document !== 'undefined' && document.hidden;
+
+      if (!hidden) {
+        if (pendingUiRef.current) {
+          setTelemetry(pendingUiRef.current.telemetry);
+          setSatellites(pendingUiRef.current.satellites);
+          pendingUiRef.current = null;
+        }
+        if (pendingLogsRef.current.length > 0) {
+          const batch = pendingLogsRef.current;
+          pendingLogsRef.current = [];
+          setNmeaLogs((prev) => {
+            const next = [...batch, ...prev];
+            return next.length > MAX_TERMINAL_LOGS ? next.slice(0, MAX_TERMINAL_LOGS) : next;
+          });
+        }
+        if (connectionStateRef.current === 'connected' || connectionStateRef.current === 'reconnecting') {
+          refreshDiagnostics();
+        }
       }
-    }, 450);
+
+      if (
+        (connectionStateRef.current === 'connected' || connectionStateRef.current === 'reconnecting') &&
+        soundAlertRef.current
+      ) {
+        const elapsed = Date.now() - lastPacketAtRef.current;
+        if (lastPacketAtRef.current > 0 && elapsed > WATCHDOG_ALARM_MS) {
+          playSignalLossAlarm();
+        }
+      }
+    }, UI_THROTTLE_MS);
+
     return () => window.clearInterval(timer);
-  }, [connectionState]);
+  }, [refreshDiagnostics]);
 
   const handleRefreshDevices = async () => {
     setFeedbackMsg(null);
@@ -362,11 +496,16 @@ export default function App() {
     if (connectionState === 'connected' || connectionState === 'reconnecting') {
       await gnssBridge.disconnectDevice();
       parserRef.current.reset();
+      pendingUiRef.current = null;
+      pendingLogsRef.current = [];
       hadFixInSessionRef.current = false;
+      resetLowBatteryAlertCooldown();
       setConnectionState('disconnected');
       setTelemetry(createInitialTelemetry());
       setSatellites([]);
+      setBtBattery(null);
       setFeedbackMsg('Desconectado. GPS interno do Android restaurado.');
+      refreshDiagnostics();
       return;
     }
 
@@ -400,6 +539,57 @@ export default function App() {
   ];
 
   const isStreamLocked = connectionState === 'connected' || connectionState === 'reconnecting';
+
+  const effectiveBattery = useMemo<ReceiverBatteryInfo | null>(() => {
+    if (!isStreamLocked && !btBattery && telemetry.receiverBatteryStatus === 'unknown') {
+      return null;
+    }
+    const percent =
+      btBattery?.percent ??
+      telemetry.receiverBatteryPercent ??
+      diagnostics?.receiverBatteryPercent ??
+      null;
+    const isLow =
+      Boolean(btBattery?.isLow) ||
+      telemetry.receiverBatteryLow ||
+      Boolean(diagnostics?.receiverBatteryLow) ||
+      (percent !== null && percent < 20);
+    const status = isLow
+      ? 'low'
+      : percent !== null
+        ? 'ok'
+        : btBattery?.status && btBattery.status !== 'unknown'
+          ? btBattery.status
+          : telemetry.receiverBatteryStatus !== 'unknown'
+            ? telemetry.receiverBatteryStatus
+            : diagnostics?.receiverBatteryStatus || 'unknown';
+    const source =
+      btBattery?.source ||
+      telemetry.receiverBatterySource ||
+      diagnostics?.receiverBatterySource ||
+      '';
+    const temperatureC =
+      telemetry.receiverTempC ??
+      btBattery?.temperatureC ??
+      diagnostics?.receiverTempC ??
+      null;
+
+    return {
+      percent,
+      status,
+      isLow,
+      source,
+      temperatureC,
+      updatedAtMs: btBattery?.updatedAtMs || 0,
+    };
+  }, [isStreamLocked, btBattery, telemetry, diagnostics]);
+
+  // Discrete audio reminder whenever merged battery state becomes low while visible
+  useEffect(() => {
+    if (isStreamLocked && effectiveBattery?.isLow && soundAlertEnabled) {
+      playLowBatteryAlert();
+    }
+  }, [isStreamLocked, effectiveBattery?.isLow, soundAlertEnabled]);
 
   return (
     <div className="min-h-screen flex flex-col bg-[#0B0F17] text-slate-100">
@@ -445,14 +635,64 @@ export default function App() {
             })}
           </nav>
 
-          <div className="flex items-center gap-3 shrink-0">
-            <span className="hidden sm:inline font-mono text-xs tabular-nums text-slate-300 whitespace-nowrap">
+          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+            <span
+              className={`${
+                effectiveBattery?.isLow ? 'hidden sm:inline' : 'inline'
+              } font-mono text-[11px] sm:text-xs tabular-nums text-slate-300 whitespace-nowrap`}
+            >
               {connectionState === 'reconnecting'
                 ? '● Reconectando'
                 : connectionState === 'connected'
                   ? `● ${telemetry.updateRateHz > 0 ? telemetry.updateRateHz.toFixed(1) : '10.0'} Hz`
                   : '○ GPS Interno'}
             </span>
+
+            {isStreamLocked && effectiveBattery && (
+              effectiveBattery.isLow ? (
+                <span
+                  title="Bateria do receptor Garmin GLO 2 baixa — conecte o cabo 12V"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#DC2626]/20 border border-[#DC2626] text-red-400 font-mono text-[10px] sm:text-xs font-bold tracking-tight animate-pulse whitespace-nowrap"
+                >
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  <span>
+                    BATERIA GLO 2 BAIXA
+                    {effectiveBattery.percent !== null ? ` (${effectiveBattery.percent}%)` : ''}
+                  </span>
+                </span>
+              ) : effectiveBattery.percent !== null ? (
+                <span
+                  title={`Bateria do receptor GNSS (${effectiveBattery.source || 'Bluetooth'})`}
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-emerald-950/50 border border-emerald-700/60 font-mono text-[11px] sm:text-xs font-semibold tabular-nums text-white whitespace-nowrap"
+                >
+                  {effectiveBattery.percent >= 75 ? (
+                    <BatteryFull className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  ) : effectiveBattery.percent >= 35 ? (
+                    <BatteryMedium className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  ) : (
+                    <BatteryLow className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  )}
+                  <span>{effectiveBattery.percent}%</span>
+                </span>
+              ) : effectiveBattery.status === 'ok' ? (
+                <span
+                  title="Alimentação do receptor GNSS normal ($PGRMT)"
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-emerald-950/50 border border-emerald-700/60 font-mono text-[11px] sm:text-xs font-semibold text-emerald-300 whitespace-nowrap"
+                >
+                  <BatteryFull className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <span>OK</span>
+                </span>
+              ) : (
+                <span
+                  title="Aguardando status de bateria do receptor GNSS"
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-slate-900 border border-slate-700/70 font-mono text-[11px] sm:text-xs text-slate-400 whitespace-nowrap"
+                >
+                  <Battery className="w-3.5 h-3.5 shrink-0" />
+                  <span>--</span>
+                </span>
+              )
+            )}
+
             <PWAInstallButton />
           </div>
         </div>
@@ -504,6 +744,12 @@ export default function App() {
               onChangeOdometerFactor={setOdometerFactor}
               feedbackMsg={feedbackMsg}
             />
+
+            <BlackboxDiagnosticsPanel
+              diagnostics={diagnostics}
+              staticHoldEnabled={staticHoldEnabled}
+              receiverBattery={effectiveBattery}
+            />
           </div>
 
           {/* Main Tab Area */}
@@ -530,8 +776,8 @@ export default function App() {
                 {/* Giant Speedometer + Coords + Altitude + Satellites */}
                 <GnssStatusTab telemetry={telemetry} />
 
-                {/* Mobile Collapsible Settings & Android Diagnostics */}
-                <div className="lg:hidden">
+                {/* Mobile Collapsible Settings & Android Diagnostics + Blackbox */}
+                <div className="lg:hidden space-y-3">
                   <RallySettingsAccordion
                     setupStatus={setupStatus}
                     onRequestPermissions={handleRequestPermissions}
@@ -553,6 +799,12 @@ export default function App() {
                     odometerFactor={odometerFactor}
                     onChangeOdometerFactor={setOdometerFactor}
                     feedbackMsg={feedbackMsg}
+                  />
+
+                  <BlackboxDiagnosticsPanel
+                    diagnostics={diagnostics}
+                    staticHoldEnabled={staticHoldEnabled}
+                    receiverBattery={effectiveBattery}
                   />
                 </div>
               </>

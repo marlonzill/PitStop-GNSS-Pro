@@ -8,9 +8,16 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothGatt;
+import android.bluetooth.BluetoothGattCallback;
+import android.bluetooth.BluetoothGattCharacteristic;
+import android.bluetooth.BluetoothGattService;
+import android.bluetooth.BluetoothProfile;
 import android.bluetooth.BluetoothSocket;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.ServiceInfo;
 import android.location.Criteria;
 import android.location.Location;
@@ -25,16 +32,22 @@ import android.os.Process;
 import android.os.SystemClock;
 import androidx.core.app.NotificationCompat;
 
-import java.io.BufferedReader;
-import java.io.InputStreamReader;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
+import java.util.Locale;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class GnssForegroundService extends Service {
     public static final String ACTION_START = "com.pitstop.gnss.action.START";
@@ -49,21 +62,117 @@ public class GnssForegroundService extends Service {
     private static final UUID SPP_UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB");
     private static final double KNOTS_TO_MPS = 0.514444444;
     private static final double STATIC_HOLD_THRESHOLD_KMH = 0.4;
-    private static final long WATCHDOG_TIMEOUT_MS = 500L;
-    private static final long SIGNAL_ALARM_TIMEOUT_MS = 1500L;
+
+    // Watchdog raised to 3000ms for Android 15/16 (One UI 8.5) Bluetooth micro-pause tolerance
+    private static final long WATCHDOG_TIMEOUT_MS = 3000L;
+    private static final long SIGNAL_ALARM_TIMEOUT_MS = 3000L;
     private static final long ALARM_COOLDOWN_MS = 2500L;
+    private static final int QUEUE_FLUSH_THRESHOLD_BYTES = 1024;
+    private static final int MAX_BLACKBOX_EVENTS = 120;
+
+    // Bluetooth Battery Service (0x180F) & Battery Level Characteristic (0x2A19)
+    private static final UUID BATTERY_SERVICE_UUID = UUID.fromString("0000180F-0000-1000-8000-00805F9B34FB");
+    private static final UUID BATTERY_LEVEL_CHAR_UUID = UUID.fromString("00002A19-0000-1000-8000-00805F9B34FB");
+    private static final String ACTION_BT_BATTERY_LEVEL_CHANGED = "android.bluetooth.device.action.BATTERY_LEVEL_CHANGED";
+    private static final String EXTRA_BT_BATTERY_LEVEL = "android.bluetooth.device.extra.BATTERY_LEVEL";
+    private static final int LOW_BATTERY_THRESHOLD_PERCENT = 20;
+    private static final long LOW_BATTERY_ALARM_COOLDOWN_MS = 60000L;
 
     public interface TelemetryBridgeListener {
         void onNmeaLine(String sentence, long timestampMs);
         void onConnectionState(String state, String reason);
         void onConnectResult(boolean connected, String deviceName, String errorMessage);
+        void onReceiverBattery(int percent, String status, boolean isLow, String source, double tempC);
+    }
+
+    public static class BlackboxEvent {
+        public final String timestamp;
+        public final String type;
+        public final String message;
+
+        public BlackboxEvent(String timestamp, String type, String message) {
+            this.timestamp = timestamp;
+            this.type = type;
+            this.message = message;
+        }
+    }
+
+    public static class BlackboxSnapshot {
+        public final String deviceModel;
+        public final String androidVersion;
+        public final double garminRxHz;
+        public final double androidInjectHz;
+        public final long maxPacketGapMs;
+        public final long droppedPackets;
+        public final long watchdogTimeoutMs;
+        public final boolean isBackgroundMode;
+        public final int receiverBatteryPercent;
+        public final String receiverBatteryStatus;
+        public final boolean receiverBatteryLow;
+        public final String receiverBatterySource;
+        public final double receiverTempC;
+        public final List<BlackboxEvent> events;
+
+        public BlackboxSnapshot(
+            String deviceModel,
+            String androidVersion,
+            double garminRxHz,
+            double androidInjectHz,
+            long maxPacketGapMs,
+            long droppedPackets,
+            long watchdogTimeoutMs,
+            boolean isBackgroundMode,
+            int receiverBatteryPercent,
+            String receiverBatteryStatus,
+            boolean receiverBatteryLow,
+            String receiverBatterySource,
+            double receiverTempC,
+            List<BlackboxEvent> events
+        ) {
+            this.deviceModel = deviceModel;
+            this.androidVersion = androidVersion;
+            this.garminRxHz = garminRxHz;
+            this.androidInjectHz = androidInjectHz;
+            this.maxPacketGapMs = maxPacketGapMs;
+            this.droppedPackets = droppedPackets;
+            this.watchdogTimeoutMs = watchdogTimeoutMs;
+            this.isBackgroundMode = isBackgroundMode;
+            this.receiverBatteryPercent = receiverBatteryPercent;
+            this.receiverBatteryStatus = receiverBatteryStatus;
+            this.receiverBatteryLow = receiverBatteryLow;
+            this.receiverBatterySource = receiverBatterySource;
+            this.receiverTempC = receiverTempC;
+            this.events = events;
+        }
     }
 
     private static volatile TelemetryBridgeListener bridgeListener;
     private static volatile GnssForegroundService activeInstance;
+    private static volatile boolean appInBackground = false;
+
+    // Persistent Blackbox state across service lifecycle so post-disconnect inspection remains intact
+    private static final Object BLACKBOX_LOCK = new Object();
+    private static final ArrayDeque<BlackboxEvent> blackboxEvents = new ArrayDeque<>();
+    private static final ArrayDeque<Long> rxTimestamps = new ArrayDeque<>();
+    private static final ArrayDeque<Long> injectTimestamps = new ArrayDeque<>();
+    private static volatile long maxPacketGapMs = 0L;
+    private static volatile long prevPositionPacketMs = 0L;
+    private static final AtomicLong droppedDelayedPackets = new AtomicLong(0L);
+    private static volatile long lastDropLogTimeMs = 0L;
+
+    private static volatile int receiverBatteryPercent = -1;
+    private static volatile String receiverBatteryStatus = "unknown";
+    private static volatile boolean receiverBatteryLow = false;
+    private static volatile String receiverBatterySource = "";
+    private static volatile double receiverTempC = Double.NaN;
+    private static volatile long lastLowBatteryAlarmMs = 0L;
 
     public static void setBridgeListener(TelemetryBridgeListener listener) {
         bridgeListener = listener;
+    }
+
+    public static void setAppInBackground(boolean inBackground) {
+        appInBackground = inBackground;
     }
 
     public static void updateLiveOptions(boolean staticHold, double odometerFactor, boolean soundAlert) {
@@ -72,6 +181,123 @@ public class GnssForegroundService extends Service {
             svc.staticHoldEnabled = staticHold;
             svc.odometerFactor = odometerFactor;
             svc.soundAlertEnabled = soundAlert;
+        }
+    }
+
+    public static void resetBlackboxMetrics() {
+        synchronized (BLACKBOX_LOCK) {
+            blackboxEvents.clear();
+            rxTimestamps.clear();
+            injectTimestamps.clear();
+            maxPacketGapMs = 0L;
+            prevPositionPacketMs = 0L;
+            droppedDelayedPackets.set(0L);
+            lastDropLogTimeMs = 0L;
+            receiverBatteryPercent = -1;
+            receiverBatteryStatus = "unknown";
+            receiverBatteryLow = false;
+            receiverBatterySource = "";
+            receiverTempC = Double.NaN;
+            lastLowBatteryAlarmMs = 0L;
+        }
+    }
+
+    private static void logBlackboxEvent(String type, String message) {
+        String ts = new SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(new Date());
+        synchronized (BLACKBOX_LOCK) {
+            if (blackboxEvents.size() >= MAX_BLACKBOX_EVENTS) {
+                blackboxEvents.removeLast();
+            }
+            blackboxEvents.addFirst(new BlackboxEvent(ts, type, message));
+        }
+    }
+
+    public static BlackboxSnapshot getBlackboxSnapshot() {
+        long now = System.currentTimeMillis();
+        long cutoff = now - 2000L;
+        double rxHz;
+        double injectHz;
+        long maxGap;
+        int batPct;
+        String batStatus;
+        boolean batLow;
+        String batSource;
+        double tempC;
+        List<BlackboxEvent> eventsCopy;
+
+        synchronized (BLACKBOX_LOCK) {
+            while (!rxTimestamps.isEmpty() && rxTimestamps.peekFirst() < cutoff) {
+                rxTimestamps.removeFirst();
+            }
+            while (!injectTimestamps.isEmpty() && injectTimestamps.peekFirst() < cutoff) {
+                injectTimestamps.removeFirst();
+            }
+            rxHz = computeRateHz(rxTimestamps);
+            injectHz = computeRateHz(injectTimestamps);
+            maxGap = maxPacketGapMs;
+            batPct = receiverBatteryPercent;
+            batStatus = receiverBatteryStatus;
+            batLow = receiverBatteryLow;
+            batSource = receiverBatterySource;
+            tempC = receiverTempC;
+            eventsCopy = new ArrayList<>(blackboxEvents);
+        }
+
+        String model = (Build.MANUFACTURER + " " + Build.MODEL).trim();
+        String androidVer = "Android " + Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT + ")";
+
+        return new BlackboxSnapshot(
+            model,
+            androidVer,
+            rxHz,
+            injectHz,
+            maxGap,
+            droppedDelayedPackets.get(),
+            WATCHDOG_TIMEOUT_MS,
+            appInBackground,
+            batPct,
+            batStatus,
+            batLow,
+            batSource,
+            tempC,
+            eventsCopy
+        );
+    }
+
+    private static double computeRateHz(ArrayDeque<Long> stamps) {
+        if (stamps.size() < 2) return stamps.size() == 1 ? 1.0 : 0.0;
+        long first = stamps.peekFirst();
+        long last = stamps.peekLast();
+        double spanSec = (last - first) / 1000.0;
+        if (spanSec <= 0.05) return stamps.size();
+        double hz = (stamps.size() - 1) / spanSec;
+        return Math.round(hz * 10.0) / 10.0;
+    }
+
+    private static void recordRxPacket(long nowMs) {
+        long cutoff = nowMs - 2000L;
+        synchronized (BLACKBOX_LOCK) {
+            if (prevPositionPacketMs > 0L) {
+                long gap = nowMs - prevPositionPacketMs;
+                if (gap > maxPacketGapMs) {
+                    maxPacketGapMs = gap;
+                }
+            }
+            prevPositionPacketMs = nowMs;
+            rxTimestamps.addLast(nowMs);
+            while (!rxTimestamps.isEmpty() && rxTimestamps.peekFirst() < cutoff) {
+                rxTimestamps.removeFirst();
+            }
+        }
+    }
+
+    private static void recordInjectPacket(long nowMs) {
+        long cutoff = nowMs - 2000L;
+        synchronized (BLACKBOX_LOCK) {
+            injectTimestamps.addLast(nowMs);
+            while (!injectTimestamps.isEmpty() && injectTimestamps.peekFirst() < cutoff) {
+                injectTimestamps.removeFirst();
+            }
         }
     }
 
@@ -86,6 +312,8 @@ public class GnssForegroundService extends Service {
     private volatile boolean hadValidFix = false;
 
     private BluetoothSocket btSocket;
+    private BluetoothGatt batteryGatt;
+    private BroadcastReceiver batteryBroadcastReceiver;
     private Thread readerThread;
     private ScheduledExecutorService watchdogExecutor;
     private PowerManager.WakeLock wakeLock;
@@ -133,6 +361,7 @@ public class GnssForegroundService extends Service {
             shouldMaintainConnection.set(false);
             activeDeviceAddress = null;
             disconnectInternal(true);
+            logBlackboxEvent("DISCONNECT", "Desconexão solicitada pelo usuário. GPS interno restaurado.");
             emitState("disconnected", "user_requested");
             stopForegroundCompat();
             stopSelf();
@@ -221,8 +450,12 @@ public class GnssForegroundService extends Service {
     @SuppressLint("MissingPermission")
     private void startConnectionAsync(String address) {
         disconnectInternal(true);
+        resetBlackboxMetrics();
+        logBlackboxEvent("CONNECT", "Iniciando conexão SPP com " + address + " (Watchdog 3000ms).");
+
         BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
         if (adapter == null) {
+            logBlackboxEvent("ERROR", "Adaptador Bluetooth indisponível.");
             emitConnectResult(false, "", "Bluetooth indisponível neste dispositivo.");
             stopForegroundCompat();
             stopSelf();
@@ -245,12 +478,15 @@ public class GnssForegroundService extends Service {
                     "PitStop GNSS Pro · " + activeDeviceName,
                     "Provedor 10 Hz ativo (WakeLock + Mock Location)"
                 );
+                registerBatteryBroadcastReceiver();
+                queryBluetoothBatteryAsync(device);
                 startWatchdog();
                 emitState("connected", "spp_ready");
                 emitConnectResult(true, activeDeviceName, null);
             } catch (Exception e) {
                 shouldMaintainConnection.set(false);
                 disconnectInternal(true);
+                logBlackboxEvent("ERROR", "Falha ao conectar SPP: " + e.getMessage());
                 emitConnectResult(false, "", "Falha ao conectar Bluetooth SPP: " + e.getMessage());
                 stopForegroundCompat();
                 stopSelf();
@@ -259,42 +495,150 @@ public class GnssForegroundService extends Service {
     }
 
     @SuppressLint("MissingPermission")
+    private BluetoothSocket connectWithFallbacks(BluetoothDevice device) throws Exception {
+        // 1. Standard secure RFCOMM SPP
+        try {
+            BluetoothSocket sock = device.createRfcommSocketToServiceRecord(SPP_UUID);
+            sock.connect();
+            logBlackboxEvent("CONNECT", "Socket SPP padrão conectado com sucesso.");
+            return sock;
+        } catch (Exception primaryErr) {
+            logBlackboxEvent("FALLBACK", "SPP padrão falhou (" + primaryErr.getMessage() + "), tentando Insecure SPP...");
+        }
+
+        // 2. Fallback: Insecure RFCOMM SPP (common on Android 15/16 One UI 8.5 & Garmin GLO 2)
+        try {
+            BluetoothSocket insecureSock = device.createInsecureRfcommSocketToServiceRecord(SPP_UUID);
+            insecureSock.connect();
+            logBlackboxEvent("FALLBACK", "Socket Insecure SPP conectado com sucesso.");
+            return insecureSock;
+        } catch (Exception insecureErr) {
+            logBlackboxEvent("FALLBACK", "Insecure SPP falhou (" + insecureErr.getMessage() + "), tentando canal RFCOMM 1...");
+        }
+
+        // 3. Fallback: Direct RFCOMM Channel 1 reflection
+        try {
+            Method createMethod = device.getClass().getMethod("createRfcommSocket", int.class);
+            BluetoothSocket ch1Sock = (BluetoothSocket) createMethod.invoke(device, 1);
+            if (ch1Sock != null) {
+                ch1Sock.connect();
+                logBlackboxEvent("FALLBACK", "Canal RFCOMM 1 conectado com sucesso.");
+                return ch1Sock;
+            }
+            throw new IllegalStateException("createRfcommSocket(1) retornou null");
+        } catch (Exception ch1Err) {
+            logBlackboxEvent("ERROR", "Todos os métodos de socket RFCOMM falharam: " + ch1Err.getMessage());
+            throw ch1Err;
+        }
+    }
+
+    @SuppressLint("MissingPermission")
     private void openSppSocketAndStartLoop(BluetoothAdapter adapter, String address) throws Exception {
         adapter.cancelDiscovery();
         BluetoothDevice device = adapter.getRemoteDevice(address);
-        btSocket = device.createRfcommSocketToServiceRecord(SPP_UUID);
-        btSocket.connect();
+        btSocket = connectWithFallbacks(device);
 
         enableMockProviders();
         hasStableFix = false;
+        synchronized (BLACKBOX_LOCK) {
+            prevPositionPacketMs = 0L;
+        }
         lastPacketTimeMs = System.currentTimeMillis();
         isRunning.set(true);
         startNmeaReaderLoop();
     }
 
+    /**
+     * Zero-lag 10 Hz NMEA reader directly over InputStream.
+     * - Flushes stale queued bytes whenever in.available() > 1024 to keep instant position at stops.
+     * - Completely suppresses WebView notifyListeners when appInBackground == true.
+     */
     private void startNmeaReaderLoop() {
         readerThread = new Thread(() -> {
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO);
-            try (BufferedReader reader = new BufferedReader(
-                new InputStreamReader(btSocket.getInputStream(), StandardCharsets.US_ASCII),
-                4096
-            )) {
-                String line;
-                while (isRunning.get() && (line = reader.readLine()) != null) {
-                    String trimmed = line.trim();
-                    if (!trimmed.startsWith("$")) continue;
+            final byte[] scratch = new byte[4096];
+            final ByteArrayOutputStream lineBuffer = new ByteArrayOutputStream(256);
 
-                    long now = System.currentTimeMillis();
-                    lastPacketTimeMs = now;
-
-                    TelemetryBridgeListener listener = bridgeListener;
-                    if (listener != null) {
-                        listener.onNmeaLine(trimmed, now);
+            try {
+                InputStream rawIn = btSocket.getInputStream();
+                while (isRunning.get()) {
+                    // Instant Queue Flush if backlog > 1024 bytes
+                    int available = rawIn.available();
+                    if (available > QUEUE_FLUSH_THRESHOLD_BYTES) {
+                        int toDrain = available - 512;
+                        long discardedCount = 0;
+                        while (toDrain > 0 && isRunning.get()) {
+                            int chunk = Math.min(scratch.length, toDrain);
+                            int read = rawIn.read(scratch, 0, chunk);
+                            if (read <= 0) break;
+                            for (int i = 0; i < read; i++) {
+                                if (scratch[i] == '\n') discardedCount++;
+                            }
+                            toDrain -= read;
+                        }
+                        // Discard partial line fragment up to next newline so next sentence starts cleanly at '$'
+                        int b;
+                        while (isRunning.get() && (b = rawIn.read()) != -1) {
+                            if (b == '\n') {
+                                discardedCount++;
+                                break;
+                            }
+                        }
+                        lineBuffer.reset();
+                        if (discardedCount > 0) {
+                            droppedDelayedPackets.addAndGet(discardedCount);
+                            long nowDrop = System.currentTimeMillis();
+                            if (nowDrop - lastDropLogTimeMs > 3000L) {
+                                lastDropLogTimeMs = nowDrop;
+                                logBlackboxEvent(
+                                    "DROP",
+                                    "Fila > 1024B limpa: " + discardedCount + " pacote(s) atrasado(s) descartado(s)."
+                                );
+                            }
+                        }
                     }
 
-                    parseAndInjectMock(trimmed);
+                    int nextByte = rawIn.read();
+                    if (nextByte == -1) {
+                        break;
+                    }
+                    if (nextByte == '\r') {
+                        continue;
+                    }
+                    if (nextByte == '\n') {
+                        if (lineBuffer.size() > 0) {
+                            String trimmed = new String(
+                                lineBuffer.toByteArray(),
+                                StandardCharsets.US_ASCII
+                            ).trim();
+                            lineBuffer.reset();
+
+                            if (trimmed.startsWith("$")) {
+                                long now = System.currentTimeMillis();
+                                lastPacketTimeMs = now;
+
+                                // Always parse & inject Mock Location at true 10 Hz even in background
+                                parseAndInjectMock(trimmed, now);
+
+                                // Pure Background Mode: suspend all WebView notifyListeners when minimized
+                                if (!appInBackground) {
+                                    TelemetryBridgeListener listener = bridgeListener;
+                                    if (listener != null) {
+                                        listener.onNmeaLine(trimmed, now);
+                                    }
+                                }
+                            }
+                        }
+                    } else if (lineBuffer.size() < 512) {
+                        lineBuffer.write(nextByte);
+                    } else {
+                        lineBuffer.reset();
+                    }
                 }
-            } catch (Exception ignored) {
+            } catch (Exception e) {
+                if (shouldMaintainConnection.get()) {
+                    logBlackboxEvent("ERROR", "Erro de leitura SPP: " + e.getMessage());
+                }
             } finally {
                 isRunning.set(false);
             }
@@ -312,16 +656,15 @@ public class GnssForegroundService extends Service {
             long now = System.currentTimeMillis();
             long elapsed = now - lastPacketTimeMs;
 
-            // Safety alarm if signal drops > 1.5s while connected
             if (soundAlertEnabled && lastPacketTimeMs > 0 && elapsed > SIGNAL_ALARM_TIMEOUT_MS) {
                 playSafetyAlarmBeep(now);
             }
 
             if (isReconnecting.get()) return;
             if (!isRunning.get() || elapsed > WATCHDOG_TIMEOUT_MS) {
-                triggerAutoReconnect();
+                triggerAutoReconnect(elapsed);
             }
-        }, 250, 150, TimeUnit.MILLISECONDS);
+        }, 500, 300, TimeUnit.MILLISECONDS);
     }
 
     private void stopWatchdog() {
@@ -342,21 +685,26 @@ public class GnssForegroundService extends Service {
     }
 
     @SuppressLint("MissingPermission")
-    private void triggerAutoReconnect() {
+    private void triggerAutoReconnect(long gapMs) {
         if (!isReconnecting.compareAndSet(false, true)) return;
 
         new Thread(() -> {
             try {
-                emitState("reconnecting", "watchdog_500ms");
+                logBlackboxEvent(
+                    "WATCHDOG",
+                    "Watchdog 3000ms acionado (silêncio de " + gapMs + " ms). Reconectando..."
+                );
+                emitState("reconnecting", "watchdog_3000ms");
                 closeSocketOnly();
 
                 BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
                 if (adapter != null && shouldMaintainConnection.get() && activeDeviceAddress != null) {
                     openSppSocketAndStartLoop(adapter, activeDeviceAddress);
+                    logBlackboxEvent("CONNECT", "Conexão SPP recuperada pelo Watchdog.");
                     emitState("connected", "watchdog_recovered");
                 }
-            } catch (Exception ignored) {
-                // Keep lastPacketTimeMs untouched so 1.5s safety alarm fires if outage persists
+            } catch (Exception e) {
+                logBlackboxEvent("ERROR", "Falha na reconexão Watchdog: " + e.getMessage());
             } finally {
                 isReconnecting.set(false);
             }
@@ -444,7 +792,7 @@ public class GnssForegroundService extends Service {
         }
     }
 
-    private void parseAndInjectMock(String sentence) {
+    private void parseAndInjectMock(String sentence, long nowMs) {
         int star = sentence.indexOf('*');
         String body = star > 0 ? sentence.substring(1, star) : sentence.substring(1);
         String[] parts = body.split(",", -1);
@@ -454,6 +802,7 @@ public class GnssForegroundService extends Service {
 
         if ("RMC".equals(type) && parts.length >= 9) {
             if ("A".equals(parts[2])) {
+                recordRxPacket(nowMs);
                 hadValidFix = true;
                 double lat = parseCoord(parts[3], parts[4]);
                 double lon = parseCoord(parts[5], parts[6]);
@@ -473,19 +822,27 @@ public class GnssForegroundService extends Service {
                         lastBearing = b;
                     } catch (NumberFormatException ignored) {}
                 }
-                pushMockLocation();
-            } else if ("V".equals(parts[2]) && hadValidFix && soundAlertEnabled) {
-                playSafetyAlarmBeep(System.currentTimeMillis());
+                pushMockLocation(nowMs);
+            } else if ("V".equals(parts[2]) && hadValidFix) {
+                hadValidFix = false;
+                logBlackboxEvent("FIX_LOST", "RMC reportou status V (Fix GPS perdido).");
+                if (soundAlertEnabled) {
+                    playSafetyAlarmBeep(nowMs);
+                }
             }
         } else if ("GGA".equals(type) && parts.length >= 10) {
             if (!parts[6].isEmpty()) {
                 try {
-                    lastFixQuality = Integer.parseInt(parts[6]);
-                    if (lastFixQuality > 0) {
+                    int qual = Integer.parseInt(parts[6]);
+                    if (qual > 0) {
                         hadValidFix = true;
-                    } else if (hadValidFix && soundAlertEnabled) {
-                        playSafetyAlarmBeep(System.currentTimeMillis());
+                    } else if (lastFixQuality > 0) {
+                        logBlackboxEvent("FIX_LOST", "GGA reportou qualidade 0 (Sem Fix).");
+                        if (soundAlertEnabled) {
+                            playSafetyAlarmBeep(nowMs);
+                        }
                     }
+                    lastFixQuality = qual;
                 } catch (NumberFormatException ignored) {}
             }
             if (lastFixQuality > 0) {
@@ -510,7 +867,7 @@ public class GnssForegroundService extends Service {
                         lastGeoidSep = Double.parseDouble(parts[11]);
                     } catch (NumberFormatException ignored) {}
                 }
-                pushMockLocation();
+                pushMockLocation(nowMs);
             }
         } else if ("GSA".equals(type) && parts.length >= 18) {
             if (!parts[16].isEmpty()) {
@@ -523,10 +880,275 @@ public class GnssForegroundService extends Service {
                     lastVdop = Double.parseDouble(parts[17]);
                 } catch (NumberFormatException ignored) {}
             }
+        } else if ("PGRMT".equalsIgnoreCase(parts[0])) {
+            double parsedTemp = Double.NaN;
+            if (parts.length > 8 && !parts[8].isEmpty()) {
+                try {
+                    double t = Double.parseDouble(parts[8].trim());
+                    if (t >= -40.0 && t <= 100.0) parsedTemp = t;
+                } catch (NumberFormatException ignored) {}
+            }
+            String flag = parts.length > 5 ? parts[5].trim().toUpperCase(Locale.US) : "";
+            Integer pctVal = parseBatteryPercentToken(flag);
+            if (pctVal != null) {
+                updateReceiverBattery(pctVal, pctVal < LOW_BATTERY_THRESHOLD_PERCENT ? "low" : "ok", "$PGRMT", parsedTemp);
+            } else if ("L".equals(flag) || "LOW".equals(flag)) {
+                updateReceiverBattery(-1, "low", "$PGRMT", parsedTemp);
+            } else if ("R".equals(flag) || "OK".equals(flag)) {
+                updateReceiverBattery(-1, "ok", "$PGRMT", parsedTemp);
+            } else if (!Double.isNaN(parsedTemp)) {
+                synchronized (BLACKBOX_LOCK) {
+                    receiverTempC = parsedTemp;
+                }
+            }
+        } else if ("PGRMB".equalsIgnoreCase(parts[0])) {
+            for (int i = 1; i < parts.length; i++) {
+                String token = parts[i].trim().toUpperCase(Locale.US);
+                if (token.isEmpty()) continue;
+                if (token.endsWith("%") || token.startsWith("BAT")) {
+                    Integer pctVal = parseBatteryPercentToken(token.replace("BATTERY", "").replace("BAT", "").replace("=", "").replace(":", "").trim());
+                    if (pctVal != null) {
+                        updateReceiverBattery(pctVal, pctVal < LOW_BATTERY_THRESHOLD_PERCENT ? "low" : "ok", "$PGRMB", Double.NaN);
+                        break;
+                    }
+                }
+                if ("LOW".equals(token) || "LOW_BAT".equals(token) || (i >= 6 && "L".equals(token))) {
+                    updateReceiverBattery(-1, "low", "$PGRMB", Double.NaN);
+                    break;
+                }
+            }
         }
     }
 
-    private void pushMockLocation() {
+    private Integer parseBatteryPercentToken(String raw) {
+        if (raw == null || raw.isEmpty()) return null;
+        String clean = raw.endsWith("%") ? raw.substring(0, raw.length() - 1).trim() : raw;
+        if (clean.isEmpty()) return null;
+        try {
+            int val = Integer.parseInt(clean);
+            if (val >= 0 && val <= 100) return val;
+        } catch (NumberFormatException ignored) {}
+        return null;
+    }
+
+    private void updateReceiverBattery(int newPercent, String newStatus, String source, double tempC) {
+        boolean shouldNotify = false;
+        boolean shouldBeepLow = false;
+        int finalPct;
+        String finalStatus;
+        boolean finalLow;
+        String finalSource;
+        double finalTemp;
+
+        synchronized (BLACKBOX_LOCK) {
+            int prevPct = receiverBatteryPercent;
+            boolean prevLow = receiverBatteryLow;
+            String prevStatus = receiverBatteryStatus;
+
+            if (!Double.isNaN(tempC)) {
+                receiverTempC = tempC;
+            }
+            if (newPercent >= 0 && newPercent <= 100) {
+                receiverBatteryPercent = newPercent;
+                receiverBatteryLow = newPercent < LOW_BATTERY_THRESHOLD_PERCENT;
+                receiverBatteryStatus = receiverBatteryLow ? "low" : "ok";
+                receiverBatterySource = source;
+            } else if ("low".equals(newStatus)) {
+                receiverBatteryLow = true;
+                receiverBatteryStatus = "low";
+                receiverBatterySource = source;
+            } else if ("ok".equals(newStatus)) {
+                if (receiverBatteryPercent >= 0 && receiverBatteryPercent < LOW_BATTERY_THRESHOLD_PERCENT) {
+                    receiverBatteryLow = true;
+                    receiverBatteryStatus = "low";
+                } else {
+                    receiverBatteryLow = false;
+                    receiverBatteryStatus = "ok";
+                    if (receiverBatterySource.isEmpty()) {
+                        receiverBatterySource = source;
+                    }
+                }
+            }
+
+            finalPct = receiverBatteryPercent;
+            finalStatus = receiverBatteryStatus;
+            finalLow = receiverBatteryLow;
+            finalSource = receiverBatterySource;
+            finalTemp = receiverTempC;
+
+            if (prevPct != finalPct || prevLow != finalLow || !prevStatus.equals(finalStatus)) {
+                shouldNotify = true;
+            }
+
+            if (finalLow) {
+                long now = System.currentTimeMillis();
+                if (!prevLow || (now - lastLowBatteryAlarmMs) >= LOW_BATTERY_ALARM_COOLDOWN_MS) {
+                    lastLowBatteryAlarmMs = now;
+                    shouldBeepLow = true;
+                }
+            }
+        }
+
+        if (shouldBeepLow) {
+            String desc = finalPct >= 0 ? (finalPct + "%") : "flag Low Battery";
+            logBlackboxEvent("BATTERY", "Alerta de bateria baixa no receptor GNSS (" + desc + " via " + finalSource + "). Conecte ao 12V.");
+            if (soundAlertEnabled && toneGenerator != null) {
+                try {
+                    toneGenerator.startTone(ToneGenerator.TONE_PROP_ACK, 160);
+                } catch (Exception ignored) {}
+            }
+        } else if (shouldNotify && finalPct >= 0 && ("BT Battery".equals(finalSource) || "GATT 0x180F".equals(finalSource))) {
+            logBlackboxEvent("BATTERY", "Nível de bateria do receptor: " + finalPct + "% (" + finalSource + ").");
+        }
+
+        // Pure Background Mode: suspend notifyListeners when appInBackground == true
+        if (shouldNotify && !appInBackground) {
+            TelemetryBridgeListener listener = bridgeListener;
+            if (listener != null) {
+                listener.onReceiverBattery(finalPct, finalStatus, finalLow, finalSource, finalTemp);
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private void registerBatteryBroadcastReceiver() {
+        unregisterBatteryBroadcastReceiver();
+        batteryBroadcastReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                if (!ACTION_BT_BATTERY_LEVEL_CHANGED.equals(intent.getAction())) return;
+                BluetoothDevice dev = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
+                if (dev == null || activeDeviceAddress == null || !activeDeviceAddress.equals(dev.getAddress())) {
+                    return;
+                }
+                int level = intent.getIntExtra(EXTRA_BT_BATTERY_LEVEL, -1);
+                if (level >= 0 && level <= 100) {
+                    updateReceiverBattery(
+                        level,
+                        level < LOW_BATTERY_THRESHOLD_PERCENT ? "low" : "ok",
+                        "BT Battery",
+                        Double.NaN
+                    );
+                }
+            }
+        };
+        try {
+            IntentFilter filter = new IntentFilter(ACTION_BT_BATTERY_LEVEL_CHANGED);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(batteryBroadcastReceiver, filter, Context.RECEIVER_EXPORTED);
+            } else {
+                registerReceiver(batteryBroadcastReceiver, filter);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void unregisterBatteryBroadcastReceiver() {
+        if (batteryBroadcastReceiver != null) {
+            try {
+                unregisterReceiver(batteryBroadcastReceiver);
+            } catch (Exception ignored) {}
+            batteryBroadcastReceiver = null;
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private void queryBluetoothBatteryAsync(BluetoothDevice device) {
+        new Thread(() -> {
+            try {
+                Method getBat = device.getClass().getMethod("getBatteryLevel");
+                Object raw = getBat.invoke(device);
+                if (raw instanceof Integer) {
+                    int lvl = (Integer) raw;
+                    if (lvl >= 0 && lvl <= 100) {
+                        updateReceiverBattery(
+                            lvl,
+                            lvl < LOW_BATTERY_THRESHOLD_PERCENT ? "low" : "ok",
+                            "BT Battery",
+                            Double.NaN
+                        );
+                        return;
+                    }
+                }
+            } catch (Exception ignored) {}
+
+            // Fallback: probe BLE GATT Battery Service (0000180F / 00002A19) if available
+            try {
+                probeGattBatteryService(device);
+            } catch (Exception ignored) {}
+        }, "PitStop-FGS-Battery").start();
+    }
+
+    @SuppressLint("MissingPermission")
+    private void probeGattBatteryService(BluetoothDevice device) {
+        closeBatteryGatt();
+        BluetoothGattCallback gattCb = new BluetoothGattCallback() {
+            @Override
+            public void onConnectionStateChange(BluetoothGatt gatt, int status, int newState) {
+                if (newState == BluetoothProfile.STATE_CONNECTED) {
+                    gatt.discoverServices();
+                } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                    closeBatteryGatt();
+                }
+            }
+
+            @Override
+            public void onServicesDiscovered(BluetoothGatt gatt, int status) {
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    closeBatteryGatt();
+                    return;
+                }
+                BluetoothGattService batService = gatt.getService(BATTERY_SERVICE_UUID);
+                if (batService == null) {
+                    closeBatteryGatt();
+                    return;
+                }
+                BluetoothGattCharacteristic batChar = batService.getCharacteristic(BATTERY_LEVEL_CHAR_UUID);
+                if (batChar == null) {
+                    closeBatteryGatt();
+                    return;
+                }
+                gatt.readCharacteristic(batChar);
+            }
+
+            @Override
+            public void onCharacteristicRead(BluetoothGatt gatt, BluetoothGattCharacteristic characteristic, int status) {
+                if (status == BluetoothGatt.GATT_SUCCESS && BATTERY_LEVEL_CHAR_UUID.equals(characteristic.getUuid())) {
+                    Integer level = characteristic.getIntValue(BluetoothGattCharacteristic.FORMAT_UINT8, 0);
+                    if (level != null && level >= 0 && level <= 100) {
+                        updateReceiverBattery(
+                            level,
+                            level < LOW_BATTERY_THRESHOLD_PERCENT ? "low" : "ok",
+                            "GATT 0x180F",
+                            Double.NaN
+                        );
+                    }
+                }
+                closeBatteryGatt();
+            }
+        };
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            batteryGatt = device.connectGatt(this, false, gattCb, BluetoothDevice.TRANSPORT_AUTO);
+        } else {
+            batteryGatt = device.connectGatt(this, false, gattCb);
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private void closeBatteryGatt() {
+        BluetoothGatt gatt = batteryGatt;
+        batteryGatt = null;
+        if (gatt != null) {
+            try {
+                gatt.disconnect();
+            } catch (Exception ignored) {}
+            try {
+                gatt.close();
+            } catch (Exception ignored) {}
+        }
+    }
+
+    private void pushMockLocation(long nowMs) {
         if (Double.isNaN(lastLat) || Double.isNaN(lastLon)) return;
         LocationManager lm = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
         if (lm == null) return;
@@ -561,8 +1183,8 @@ public class GnssForegroundService extends Service {
         double effectiveVdop = (lastVdop > 0.0) ? lastVdop : lastHdop;
         float verticalAccuracy = (float) Math.max(0.5, effectiveVdop * 2.5);
 
-        long nowMs = System.currentTimeMillis();
         long elapsedNanos = SystemClock.elapsedRealtimeNanos();
+        boolean injectedAny = false;
 
         for (String provider : getTargetProviders(lm)) {
             try {
@@ -583,7 +1205,12 @@ public class GnssForegroundService extends Service {
                 }
 
                 lm.setTestProviderLocation(provider, loc);
+                injectedAny = true;
             } catch (Exception ignored) {}
+        }
+
+        if (injectedAny) {
+            recordInjectPacket(nowMs);
         }
     }
 
@@ -638,6 +1265,8 @@ public class GnssForegroundService extends Service {
     private void disconnectInternal(boolean fullTeardown) {
         if (fullTeardown) {
             stopWatchdog();
+            unregisterBatteryBroadcastReceiver();
+            closeBatteryGatt();
             releaseRallyWakeLock();
         }
         closeSocketOnly();

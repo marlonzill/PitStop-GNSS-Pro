@@ -134,6 +134,11 @@ export function createInitialTelemetry(): GnssTelemetry {
     constellationsActive: [],
     bytesPerSec: 0,
     staticHoldEngaged: false,
+    receiverBatteryPercent: null,
+    receiverBatteryStatus: 'unknown',
+    receiverBatteryLow: false,
+    receiverBatterySource: '',
+    receiverTempC: null,
   };
 }
 
@@ -222,7 +227,7 @@ export class NmeaStreamParser {
     const starIdx = trimmed.indexOf('*');
     const content = starIdx !== -1 ? trimmed.slice(1, starIdx) : trimmed.slice(1);
     const fields = content.split(',');
-    const header = fields[0] || '';
+    const header = (fields[0] || '').toUpperCase();
     const talker = header.slice(0, 2);
     const type = header.slice(2);
 
@@ -412,6 +417,54 @@ export class NmeaStreamParser {
         if (!Number.isNaN(kmh)) {
           this.telemetry.rawSpeedKmh = Math.max(0, kmh) * this.odometerFactor;
           this.telemetry.speedKmh = this.telemetry.staticHoldEngaged ? 0 : this.telemetry.rawSpeedKmh;
+        }
+      }
+    } else if (header === 'PGRMT') {
+      // Garmin Sensor Status: $PGRMT,<model>,<rom>,<rx_fail>,<stored_data>,<rtc_bat>,<osc>,<data>,<temp_C>,<cfg>
+      const powerFlag = (fields[5] || '').trim().toUpperCase();
+      const tempVal = Number.parseFloat((fields[8] || '').trim());
+      if (!Number.isNaN(tempVal) && tempVal >= -40 && tempVal <= 100) {
+        this.telemetry.receiverTempC = tempVal;
+      }
+
+      const numericMatch = powerFlag.match(/^(\d{1,3})%?$/);
+      if (numericMatch) {
+        const pct = Math.max(0, Math.min(100, Number.parseInt(numericMatch[1], 10)));
+        this.telemetry.receiverBatteryPercent = pct;
+        this.telemetry.receiverBatteryLow = pct < 20;
+        this.telemetry.receiverBatteryStatus = pct < 20 ? 'low' : 'ok';
+        this.telemetry.receiverBatterySource = '$PGRMT';
+      } else if (powerFlag === 'L' || powerFlag === 'LOW') {
+        this.telemetry.receiverBatteryLow = true;
+        this.telemetry.receiverBatteryStatus = 'low';
+        this.telemetry.receiverBatterySource = '$PGRMT';
+      } else if (powerFlag === 'R' || powerFlag === 'OK') {
+        this.telemetry.receiverBatteryLow =
+          this.telemetry.receiverBatteryPercent !== null && this.telemetry.receiverBatteryPercent < 20;
+        this.telemetry.receiverBatteryStatus = this.telemetry.receiverBatteryLow ? 'low' : 'ok';
+        if (!this.telemetry.receiverBatterySource) {
+          this.telemetry.receiverBatterySource = '$PGRMT';
+        }
+      }
+    } else if (header === 'PGRMB') {
+      // Garmin Beacon / Extended Power Status
+      for (let i = 1; i < fields.length; i++) {
+        const token = (fields[i] || '').trim().toUpperCase();
+        if (!token) continue;
+        const pctMatch = token.match(/^(?:BAT(?:TERY)?[=:]?)?(\d{1,3})%$/);
+        if (pctMatch) {
+          const pct = Math.max(0, Math.min(100, Number.parseInt(pctMatch[1], 10)));
+          this.telemetry.receiverBatteryPercent = pct;
+          this.telemetry.receiverBatteryLow = pct < 20;
+          this.telemetry.receiverBatteryStatus = pct < 20 ? 'low' : 'ok';
+          this.telemetry.receiverBatterySource = '$PGRMB';
+          break;
+        }
+        if (token === 'LOW' || token === 'LOW_BAT' || (i >= 6 && token === 'L')) {
+          this.telemetry.receiverBatteryLow = true;
+          this.telemetry.receiverBatteryStatus = 'low';
+          this.telemetry.receiverBatterySource = '$PGRMB';
+          break;
         }
       }
     }

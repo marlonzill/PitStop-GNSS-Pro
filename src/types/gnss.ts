@@ -20,6 +20,17 @@ export interface SatelliteInfo {
   inUse: boolean;
 }
 
+export type ReceiverBatteryStatus = 'unknown' | 'ok' | 'low';
+
+export interface ReceiverBatteryInfo {
+  percent: number | null;
+  status: ReceiverBatteryStatus;
+  isLow: boolean;
+  source: string;
+  temperatureC: number | null;
+  updatedAtMs: number;
+}
+
 export interface GnssTelemetry {
   speedKmh: number;
   rawSpeedKmh: number;
@@ -46,6 +57,11 @@ export interface GnssTelemetry {
   constellationsActive: GnssConstellation[];
   bytesPerSec: number;
   staticHoldEngaged: boolean;
+  receiverBatteryPercent: number | null;
+  receiverBatteryStatus: ReceiverBatteryStatus;
+  receiverBatteryLow: boolean;
+  receiverBatterySource: string;
+  receiverTempC: number | null;
 }
 
 export interface NmeaLogEntry {
@@ -62,6 +78,29 @@ export interface AndroidSetupStatus {
   mockLocationEnabled: boolean;
   batteryOptimizationIgnored: boolean;
   isNativeAndroid: boolean;
+}
+
+export interface BlackboxEvent {
+  timestamp: string;
+  type: 'CONNECT' | 'FALLBACK' | 'DISCONNECT' | 'WATCHDOG' | 'ERROR' | 'DROP' | 'FIX_LOST' | 'BATTERY' | string;
+  message: string;
+}
+
+export interface BlackboxDiagnostics {
+  deviceModel: string;
+  androidVersion: string;
+  garminRxHz: number;
+  androidInjectHz: number;
+  maxPacketGapMs: number;
+  droppedPackets: number;
+  watchdogTimeoutMs: number;
+  isBackgroundMode: boolean;
+  receiverBatteryPercent?: number | null;
+  receiverBatteryStatus?: ReceiverBatteryStatus;
+  receiverBatteryLow?: boolean;
+  receiverBatterySource?: string;
+  receiverTempC?: number | null;
+  events: BlackboxEvent[];
 }
 
 export type ConnectionState = 'disconnected' | 'connecting' | 'connected' | 'reconnecting';

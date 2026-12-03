@@ -53,6 +53,87 @@ public class GnssMockPlugin extends Plugin implements GnssForegroundService.Tele
     public void load() {
         super.load();
         GnssForegroundService.setBridgeListener(this);
+        GnssForegroundService.setAppInBackground(false);
+    }
+
+    @Override
+    protected void handleOnPause() {
+        super.handleOnPause();
+        // Pure background mode: suspend all WebView notifyListeners immediately
+        GnssForegroundService.setAppInBackground(true);
+    }
+
+    @Override
+    protected void handleOnResume() {
+        super.handleOnResume();
+        GnssForegroundService.setAppInBackground(false);
+    }
+
+    @PluginMethod
+    public void setUiVisibility(PluginCall call) {
+        Boolean visible = call.getBoolean("visible", true);
+        GnssForegroundService.setAppInBackground(visible != null && !visible);
+        JSObject res = new JSObject();
+        res.put("ok", true);
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void getBlackboxDiagnostics(PluginCall call) {
+        GnssForegroundService.BlackboxSnapshot snap = GnssForegroundService.getBlackboxSnapshot();
+        JSObject res = new JSObject();
+        res.put("deviceModel", snap.deviceModel);
+        res.put("androidVersion", snap.androidVersion);
+        res.put("garminRxHz", snap.garminRxHz);
+        res.put("androidInjectHz", snap.androidInjectHz);
+        res.put("maxPacketGapMs", snap.maxPacketGapMs);
+        res.put("droppedPackets", snap.droppedPackets);
+        res.put("watchdogTimeoutMs", snap.watchdogTimeoutMs);
+        res.put("isBackgroundMode", snap.isBackgroundMode);
+        if (snap.receiverBatteryPercent >= 0) {
+            res.put("receiverBatteryPercent", snap.receiverBatteryPercent);
+        } else {
+            res.put("receiverBatteryPercent", JSObject.NULL);
+        }
+        res.put("receiverBatteryStatus", snap.receiverBatteryStatus);
+        res.put("receiverBatteryLow", snap.receiverBatteryLow);
+        res.put("receiverBatterySource", snap.receiverBatterySource);
+        if (!Double.isNaN(snap.receiverTempC)) {
+            res.put("receiverTempC", snap.receiverTempC);
+        } else {
+            res.put("receiverTempC", JSObject.NULL);
+        }
+
+        JSArray eventsArray = new JSArray();
+        for (GnssForegroundService.BlackboxEvent ev : snap.events) {
+            JSObject obj = new JSObject();
+            obj.put("timestamp", ev.timestamp);
+            obj.put("type", ev.type);
+            obj.put("message", ev.message);
+            eventsArray.put(obj);
+        }
+        res.put("events", eventsArray);
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void getReceiverBattery(PluginCall call) {
+        GnssForegroundService.BlackboxSnapshot snap = GnssForegroundService.getBlackboxSnapshot();
+        JSObject res = new JSObject();
+        if (snap.receiverBatteryPercent >= 0) {
+            res.put("percent", snap.receiverBatteryPercent);
+        } else {
+            res.put("percent", JSObject.NULL);
+        }
+        res.put("status", snap.receiverBatteryStatus);
+        res.put("isLow", snap.receiverBatteryLow);
+        res.put("source", snap.receiverBatterySource);
+        if (!Double.isNaN(snap.receiverTempC)) {
+            res.put("temperatureC", snap.receiverTempC);
+        } else {
+            res.put("temperatureC", JSObject.NULL);
+        }
+        call.resolve(res);
     }
 
     @PluginMethod
@@ -303,6 +384,25 @@ public class GnssMockPlugin extends Plugin implements GnssForegroundService.Tele
         } else {
             call.reject(errorMessage != null ? errorMessage : "Falha na conexão Bluetooth SPP.");
         }
+    }
+
+    @Override
+    public void onReceiverBattery(int percent, String status, boolean isLow, String source, double tempC) {
+        JSObject payload = new JSObject();
+        if (percent >= 0) {
+            payload.put("percent", percent);
+        } else {
+            payload.put("percent", JSObject.NULL);
+        }
+        payload.put("status", status);
+        payload.put("isLow", isLow);
+        payload.put("source", source);
+        if (!Double.isNaN(tempC)) {
+            payload.put("temperatureC", tempC);
+        } else {
+            payload.put("temperatureC", JSObject.NULL);
+        }
+        notifyListeners("onReceiverBattery", payload);
     }
 
     @Override
