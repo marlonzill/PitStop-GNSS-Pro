@@ -1,0 +1,86 @@
+name: Build Android APK (PitStop GNSS Pro)
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    name: Build PitStop-GNSS-Pro.apk
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Ensure capacitor.config.json
+        run: |
+          node -e "
+            const fs = require('fs');
+            const cfg = {
+              appId: 'com.pitstop.gnss',
+              appName: 'PitStop GNSS Pro',
+              webDir: 'dist',
+              bundledWebRuntime: false,
+              android: { backgroundColor: '#0B0F17', allowMixedContent: false },
+              server: { androidScheme: 'https' }
+            };
+            fs.writeFileSync('capacitor.config.json', JSON.stringify(cfg, null, 2));
+            if (fs.existsSync('capacitor.config.ts')) fs.unlinkSync('capacitor.config.ts');
+          "
+
+      - name: Build web assets
+        run: npm run build
+
+      - name: Add Android platform & patch native GNSS plugin
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          node native-android/patch-android.mjs
+          npx cap sync android
+
+      - name: Generate Android app icons via @capacitor/assets
+        run: |
+          mkdir -p assets
+          cp public/app-icon.png assets/icon-only.png
+          if command -v convert >/dev/null 2>&1; then
+            convert public/app-icon.png -resize 760x760 -background "#000000" -gravity center -extent 1024x1024 assets/icon-foreground.png
+            convert -size 1024x1024 xc:"#000000" assets/icon-background.png
+          fi
+          npx capacitor-assets generate --android --iconBackgroundColor '#000000' --iconBackgroundColorDark '#000000'
+
+      - name: Compile Debug APK with Gradle
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Prepare PitStop-GNSS-Pro.apk artifact
+        run: |
+          mkdir -p release-apk
+          cp android/app/build/outputs/apk/debug/app-debug.apk release-apk/PitStop-GNSS-Pro.apk
+
+      - name: Upload PitStop-GNSS-Pro.apk
+        uses: actions/upload-artifact@v4
+        with:
+          name: PitStop-GNSS-Pro.apk
+          path: release-apk/PitStop-GNSS-Pro.apk
+          retention-days: 30

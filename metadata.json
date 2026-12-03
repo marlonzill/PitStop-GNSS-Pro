@@ -1,0 +1,6 @@
+{
+  "name": "PitStop GNSS Pro",
+  "description": "Receptor Bluetooth GNSS de alta precisão (10 Hz) e provedor de localização externa para Android com Garmin GLO 2 e NMEA 0183.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

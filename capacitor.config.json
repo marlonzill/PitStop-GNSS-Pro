@@ -1,0 +1,13 @@
+{
+  "appId": "com.pitstop.gnss",
+  "appName": "PitStop GNSS Pro",
+  "webDir": "dist",
+  "bundledWebRuntime": false,
+  "android": {
+    "backgroundColor": "#0B0F17",
+    "allowMixedContent": false
+  },
+  "server": {
+    "androidScheme": "https"
+  }
+}
