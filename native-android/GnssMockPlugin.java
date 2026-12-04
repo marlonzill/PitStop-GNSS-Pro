@@ -82,6 +82,7 @@ public class GnssMockPlugin extends Plugin implements GnssForegroundService.Tele
     private JSObject snapshotToJs(GnssForegroundService.TelemetrySnapshot snap) {
         JSObject res = new JSObject();
         res.put("connectionState", snap.connectionState);
+        res.put("deviceName", snap.deviceName);
         if (!Double.isNaN(snap.latitude)) {
             res.put("latitude", snap.latitude);
         } else {

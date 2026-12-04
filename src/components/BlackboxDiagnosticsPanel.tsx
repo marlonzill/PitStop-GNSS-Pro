@@ -356,7 +356,7 @@ export const BlackboxDiagnosticsPanel: React.FC<BlackboxDiagnosticsPanelProps> =
             <div className="rounded-lg bg-[#0B0F17] border border-slate-800 px-3 py-2">
               <div className="text-[11px] text-slate-400">Watchdog SPP</div>
               <div className="font-mono font-bold text-emerald-400 tabular-nums mt-0.5">
-                {diagnostics ? `${diagnostics.watchdogTimeoutMs} ms` : '3000 ms'}
+                {diagnostics ? `${diagnostics.watchdogTimeoutMs} ms` : '10000 ms'}
               </div>
             </div>
           </div>

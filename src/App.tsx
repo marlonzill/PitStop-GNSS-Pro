@@ -18,7 +18,7 @@ import { createInitialTelemetrySnapshot } from './utils/nmeaParser';
 const OFFICIAL_LOGO_SRC =
   '/assets/aistudio/seedream-5.0-flash_Using_the_exact_layout_metallic_chrome_and_crimson_red_typography_style_and_pure-0_fdd5a4e6.jpg';
 
-const UI_POLL_INTERVAL_MS = 500;
+const UI_POLL_INTERVAL_MS = 250;
 const STORAGE_LAST_DEVICE = 'pitstop_last_device_address';
 const STORAGE_AUTO_CONNECT = 'pitstop_auto_connect';
 const STORAGE_ODOMETER_FACTOR = 'pitstop_odometer_factor';
@@ -251,9 +251,9 @@ export default function App() {
         if (!active) return;
         setConnectionState(state);
         if (state === 'reconnecting') {
-          setFeedbackMsg('Watchdog 3000ms: queda real detectada. Reconectando automaticamente...');
+          setFeedbackMsg('Watchdog 10s: queda real detectada. Reconectando automaticamente...');
         } else if (state === 'connected') {
-          setFeedbackMsg('Fluxo 10 Hz Zero-Lag ativo.');
+          setFeedbackMsg('Fluxo 10 Hz ativo.');
         }
         refreshDiagnostics();
       })
@@ -269,13 +269,26 @@ export default function App() {
     };
   }, [refreshDiagnostics]);
 
-  // Lightweight 500ms (2 Hz) foreground Blackbox poll only while visible & connected
+  // Lightweight 250ms foreground snapshot + diagnostics sync only while visible & connected
   useEffect(() => {
+    let tick = 0;
     const timer = window.setInterval(() => {
       const hidden = typeof document !== 'undefined' && document.hidden;
       if (hidden) return;
       if (connectionStateRef.current === 'connected' || connectionStateRef.current === 'reconnecting') {
-        refreshDiagnostics();
+        gnssBridge
+          .getTelemetrySnapshot()
+          .then((snap) => {
+            setSnapshot(snap);
+            if (snap.connectionState) {
+              setConnectionState(snap.connectionState);
+            }
+          })
+          .catch(() => {});
+        tick += 1;
+        if (tick % 2 === 0) {
+          refreshDiagnostics();
+        }
       }
     }, UI_POLL_INTERVAL_MS);
 
@@ -391,6 +404,7 @@ export default function App() {
   };
 
   const isStreamLocked = connectionState === 'connected' || connectionState === 'reconnecting';
+  const selectedDeviceName = devices.find((d) => d.address === selectedAddress)?.name;
 
   return (
     <div className="min-h-screen flex flex-col bg-[#0B0F17] text-slate-100">
@@ -446,7 +460,11 @@ export default function App() {
         </div>
 
         {/* 2. Direct Color-Coded Status Strip */}
-        <LiveStatusCard connectionState={connectionState} snapshot={snapshot} />
+        <LiveStatusCard
+          connectionState={connectionState}
+          snapshot={snapshot}
+          selectedDeviceName={selectedDeviceName}
+        />
 
         {/* 3. Live 2-Column Technical Telemetry Table in Portuguese */}
         <TelemetryTable

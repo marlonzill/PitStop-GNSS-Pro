@@ -5,19 +5,25 @@ import type { ConnectionState, GnssTelemetrySnapshot } from '../types/gnss';
 interface LiveStatusCardProps {
   connectionState: ConnectionState;
   snapshot: GnssTelemetrySnapshot;
+  selectedDeviceName?: string;
 }
 
 export const LiveStatusCard: React.FC<LiveStatusCardProps> = ({
   connectionState,
   snapshot,
+  selectedDeviceName,
 }) => {
   const isConnected = connectionState === 'connected' || connectionState === 'reconnecting';
   const hasFix =
-    snapshot.hasFix &&
     snapshot.fixQuality > 0 &&
     snapshot.latitude !== null &&
-    snapshot.longitude !== null;
+    snapshot.latitude !== 0 &&
+    snapshot.longitude !== null &&
+    snapshot.longitude !== 0;
   const rateText = snapshot.updateRateHz > 0 ? snapshot.updateRateHz.toFixed(1) : '10.0';
+  const deviceLabel = (snapshot.deviceName || selectedDeviceName || 'GARMIN GLO 2')
+    .trim()
+    .toUpperCase();
 
   if (isConnected && hasFix && connectionState !== 'reconnecting') {
     return (
@@ -28,13 +34,13 @@ export const LiveStatusCard: React.FC<LiveStatusCardProps> = ({
       >
         <div className="flex items-center gap-2.5 min-w-0">
           <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
-          <span className="font-display text-sm sm:text-base font-bold tracking-wide text-emerald-50 tabular-nums">
-            GPS EXTERNO ATIVO • {rateText} Hz
+          <span className="font-display text-sm sm:text-base font-bold tracking-wide text-emerald-50 truncate">
+            GPS EXTERNO ATIVO • {deviceLabel}
           </span>
         </div>
 
         <span className="font-mono text-xs font-semibold text-emerald-300 tabular-nums shrink-0">
-          {snapshot.fixQualityLabel} · ±{snapshot.accuracyM > 0 ? snapshot.accuracyM.toFixed(1) : '0.8'} m
+          {rateText} Hz · {snapshot.fixQualityLabel}
         </span>
       </div>
     );
@@ -51,7 +57,7 @@ export const LiveStatusCard: React.FC<LiveStatusCardProps> = ({
           <SatelliteDish className="w-5 h-5 text-amber-400 shrink-0" />
           <span className="font-display text-xs sm:text-sm font-bold tracking-wide text-amber-50">
             {connectionState === 'reconnecting'
-              ? 'WATCHDOG 3000MS • RECONECTANDO BLUETOOTH...'
+              ? 'WATCHDOG 10S • RECONECTANDO BLUETOOTH...'
               : 'BLUETOOTH OK • BUSCANDO SATÉLITES'}
           </span>
         </div>

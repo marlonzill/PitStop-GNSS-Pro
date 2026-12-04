@@ -49,7 +49,7 @@ export function buildFullReportText(
     `Intervalo Máximo entre Pacotes: ${diagnostics?.maxPacketGapMs ?? 0} ms`,
     `Pacotes Atrasados Descartados: ${diagnostics?.droppedPackets ?? snapshot.droppedPackets}`,
     `Picos Cinemáticos Filtrados (>260 km/h): ${diagnostics?.filteredSpikes ?? 0}`,
-    `Status Watchdog SPP: Ativo (${diagnostics?.watchdogTimeoutMs ?? 3000} ms)`,
+    `Status Watchdog SPP: Ativo (${diagnostics?.watchdogTimeoutMs ?? 10000} ms)`,
     '',
     '--- Histórico Completo de Eventos da Sessão ---',
   ];

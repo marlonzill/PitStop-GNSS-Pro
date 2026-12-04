@@ -54,6 +54,7 @@ function formatLocalTimeMs(epochMs: number): string {
 export function createInitialTelemetrySnapshot(): GnssTelemetrySnapshot {
   return {
     connectionState: 'disconnected',
+    deviceName: '',
     latitude: null,
     longitude: null,
     gnssTime: '--:--:--.---',

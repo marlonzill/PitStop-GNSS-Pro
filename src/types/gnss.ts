@@ -10,6 +10,7 @@ export type ConnectionState = 'disconnected' | 'connecting' | 'connected' | 'rec
 
 export interface GnssTelemetrySnapshot {
   connectionState: ConnectionState;
+  deviceName?: string;
   latitude: number | null;
   longitude: number | null;
   gnssTime: string;

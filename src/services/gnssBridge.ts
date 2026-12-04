@@ -131,6 +131,7 @@ class GnssBridgeService {
     isNativeAndroid: false,
   };
   private simConnectionState: ConnectionState = 'disconnected';
+  private simDeviceName = '';
   private simTick = 0;
   private simBackground = false;
   private simPrevRxAt = 0;
@@ -173,6 +174,7 @@ class GnssBridgeService {
     return {
       ...this.simParser.getSnapshot(),
       connectionState: this.simConnectionState,
+      deviceName: this.simDeviceName,
     };
   }
 
@@ -193,7 +195,7 @@ class GnssBridgeService {
       ggaPackets: snap.ggaPackets,
       rmcPackets: snap.rmcPackets,
       filteredSpikes: 0,
-      watchdogTimeoutMs: 3000,
+      watchdogTimeoutMs: 10000,
       isBackgroundMode: this.simBackground,
       events: [...this.simEvents],
     };
@@ -363,9 +365,10 @@ class GnssBridgeService {
     this.simMaxGapMs = 0;
     this.simEvents = [];
     this.simConnectionState = 'connected';
+    this.simDeviceName = dev.name;
     this.pushSimEvent(
       'CONNECT',
-      `Simulador Zero-Lag conectado a ${dev.name} (${dev.address}) · Watchdog 3000ms.`
+      `Simulador conectado a ${dev.name} (${dev.address}) · Watchdog 10000ms.`
     );
     this.startSimulator(dev.maxRateHz || 10);
     return { connected: true, deviceName: dev.name };
@@ -377,6 +380,7 @@ class GnssBridgeService {
     }
     this.stopSimulator();
     this.simConnectionState = 'disconnected';
+    this.simDeviceName = '';
     this.simParser.reset();
     this.pushSimEvent('DISCONNECT', 'Desconectado. GPS interno restaurado.');
     return { disconnected: true };
@@ -491,12 +495,13 @@ class GnssBridgeService {
     this.simParser.ingestSentence(rmc, nowMs);
     this.simParser.ingestSentence(gga, nowMs);
 
-    // 2 Hz UI emission only when foregrounded (500ms)
-    if (!this.simBackground && nowMs - this.simLastUiEmitAt >= 500) {
+    // 4 Hz (250ms) UI emission when foregrounded
+    if (!this.simBackground && nowMs - this.simLastUiEmitAt >= 250) {
       this.simLastUiEmitAt = nowMs;
       const snap: GnssTelemetrySnapshot = {
         ...this.simParser.getSnapshot(),
         connectionState: this.simConnectionState,
+        deviceName: this.simDeviceName,
       };
       for (const cb of this.simSnapshotListeners) {
         cb(snap);
