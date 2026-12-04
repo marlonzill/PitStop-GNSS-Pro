@@ -133,9 +133,14 @@ export const TelemetryTable: React.FC<TelemetryTableProps> = ({
       value: String(snapshot.rmcPackets),
     },
     {
-      label: 'Pacotes Atrasados Descartados',
+      label: 'Pacotes Atrasados Descartados (>1500 ms)',
       value: String(snapshot.droppedPackets),
       accent: snapshot.droppedPackets > 0 ? 'amber' : 'default',
+    },
+    {
+      label: 'Pacotes Corrompidos Rejeitados (Checksum)',
+      value: String(snapshot.corruptedPackets),
+      accent: snapshot.corruptedPackets > 0 ? 'rose' : 'default',
     },
   ];
 
@@ -215,34 +220,32 @@ export const TelemetryTable: React.FC<TelemetryTableProps> = ({
       </div>
 
       {/* 2-Column Technical Telemetry Table in Portuguese */}
-      <div className="overflow-x-auto">
-        <table className="w-full text-left border-collapse">
-          <thead>
-            <tr className="border-b border-slate-800 bg-[#0E1420]/70 text-[11px] font-semibold text-slate-400">
-              <th scope="col" className="px-4 py-2">
-                Parâmetro GNSS
-              </th>
-              <th scope="col" className="px-4 py-2 text-right">
-                Valor em Tempo Real
-              </th>
+      <table className="w-full text-left border-collapse">
+        <thead>
+          <tr className="border-b border-slate-800 bg-[#0E1420]/70 text-[11px] font-semibold text-slate-400">
+            <th scope="col" className="px-4 py-2">
+              Parâmetro GNSS
+            </th>
+            <th scope="col" className="px-4 py-2 text-right">
+              Valor em Tempo Real
+            </th>
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-slate-800/70 text-xs sm:text-sm">
+          {rows.map((row) => (
+            <tr key={row.label} className="hover:bg-slate-800/25 transition-colors">
+              <td className="px-4 py-2.5 text-slate-300 font-medium">{row.label}</td>
+              <td
+                className={`px-4 py-2.5 text-right font-mono font-bold tabular-nums whitespace-nowrap ${getValueColor(
+                  row.accent
+                )}`}
+              >
+                {row.value}
+              </td>
             </tr>
-          </thead>
-          <tbody className="divide-y divide-slate-800/70 text-xs sm:text-sm">
-            {rows.map((row) => (
-              <tr key={row.label} className="hover:bg-slate-800/25 transition-colors">
-                <td className="px-4 py-2.5 text-slate-300 font-medium">{row.label}</td>
-                <td
-                  className={`px-4 py-2.5 text-right font-mono font-bold tabular-nums whitespace-nowrap ${getValueColor(
-                    row.accent
-                  )}`}
-                >
-                  {row.value}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+          ))}
+        </tbody>
+      </table>
     </section>
   );
 };

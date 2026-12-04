@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Settings } from 'lucide-react';
 import { BlackboxDiagnosticsPanel } from './components/BlackboxDiagnosticsPanel';
 import { DeviceSelectorBar, PrimaryConnectButton } from './components/ConnectionPanel';
 import { LiveStatusCard } from './components/LiveStatusCard';
@@ -82,6 +83,7 @@ export default function App() {
     createInitialTelemetrySnapshot()
   );
   const [diagnostics, setDiagnostics] = useState<BlackboxDiagnostics | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
 
   const autoConnectRanRef = useRef(false);
   const connectionStateRef = useRef<ConnectionState>(connectionState);
@@ -406,32 +408,36 @@ export default function App() {
 
   const isStreamLocked = connectionState === 'connected' || connectionState === 'reconnecting';
   const selectedDeviceName = devices.find((d) => d.address === selectedAddress)?.name;
+  const hasSetupAlert =
+    !setupStatus.bluetoothPermission ||
+    !setupStatus.locationPermission ||
+    !setupStatus.mockLocationEnabled;
 
   return (
     <div className="min-h-screen flex flex-col bg-[#0B0F17] text-slate-100">
       {/* Compact Top Header with Safe Margin from Android Status/Clock Bar */}
-      <header className="sticky top-0 z-30 pt-safe-header pb-2.5 bg-black/95 backdrop-blur-md border-b border-slate-800/80 px-4 sm:px-6">
-        <div className="max-w-6xl mx-auto min-h-[44px] flex items-center justify-between gap-4">
-          <div className="flex items-center gap-2.5 min-w-0">
+      <header className="sticky top-0 z-30 pt-safe-header pb-2.5 bg-black/95 backdrop-blur-md border-b border-slate-800/80 px-3.5 sm:px-6">
+        <div className="max-w-6xl mx-auto min-h-[44px] flex items-center justify-between gap-2 sm:gap-4">
+          <div className="flex items-center gap-2 min-w-0">
             <img
               src={OFFICIAL_LOGO_SRC}
               alt="PitStop GNSS Pro"
-              className="h-9 w-auto object-contain mix-blend-lighten select-none shrink-0"
+              className="h-8 sm:h-9 w-auto object-contain mix-blend-lighten select-none shrink-0"
               referrerPolicy="no-referrer"
             />
-            <span className="font-display text-sm sm:text-base font-bold tracking-wide text-white whitespace-nowrap shrink-0">
+            <span className="font-display text-xs sm:text-base font-bold tracking-wide text-white whitespace-nowrap shrink-0">
               PitStop GNSS <span className="text-[#DC2626]">Pro</span>
             </span>
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
-            <span className="font-mono text-xs tabular-nums text-slate-400 whitespace-nowrap">
+          <div className="flex items-center gap-2 shrink-0">
+            <span className="font-mono text-[11px] sm:text-xs tabular-nums text-slate-400 whitespace-nowrap">
               {APP_VERSION}
             </span>
             <span aria-hidden="true" className="text-slate-700 text-xs">
               ·
             </span>
-            <span className="font-mono text-xs tabular-nums text-slate-300 whitespace-nowrap">
+            <span className="font-mono text-[11px] sm:text-xs tabular-nums text-slate-300 whitespace-nowrap">
               {connectionState === 'reconnecting'
                 ? 'Reconectando'
                 : connectionState === 'connected'
@@ -439,12 +445,57 @@ export default function App() {
                   : 'GPS Interno'}
             </span>
             <PWAInstallButton />
+            <button
+              type="button"
+              onClick={() => setSettingsOpen((prev) => !prev)}
+              aria-expanded={settingsOpen}
+              aria-label="Configurações Android e Caixa-Preta"
+              title="Configurações Android & Caixa-Preta (.TXT)"
+              className={`relative h-9 w-9 rounded-lg border flex items-center justify-center transition-colors cursor-pointer shrink-0 ${
+                settingsOpen
+                  ? 'bg-[#DC2626]/20 border-[#DC2626] text-white'
+                  : 'bg-[#111827] border-slate-800 hover:border-slate-700 text-slate-200'
+              }`}
+            >
+              <Settings
+                className={`w-4 h-4 transition-transform duration-200 ${
+                  settingsOpen ? 'rotate-45 text-[#EF4444]' : ''
+                }`}
+              />
+              {hasSetupAlert && (
+                <span
+                  aria-label="Permissão ou Local Fictício pendente"
+                  className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-[#EF4444] ring-2 ring-black"
+                />
+              )}
+            </button>
           </div>
         </div>
       </header>
 
       {/* Single-Screen Lightweight Technical Layout */}
       <main className="flex-1 w-full max-w-6xl mx-auto px-3.5 sm:px-6 pt-3.5 pb-safe-main space-y-3.5">
+        {/* Top Expandable Panel: Android Settings & Blackbox .TXT (above telemetry table) */}
+        <BlackboxDiagnosticsPanel
+          isOpen={settingsOpen}
+          onClose={() => setSettingsOpen(false)}
+          setupStatus={setupStatus}
+          deviceCompat={deviceCompat}
+          snapshot={snapshot}
+          diagnostics={diagnostics}
+          onRefreshDiagnostics={refreshDiagnostics}
+          onRequestPermissions={handleRequestPermissions}
+          onOpenDevSettings={handleOpenDevSettings}
+          onRequestBatteryWhitelist={handleRequestBatteryWhitelist}
+          onOpenSystemBluetoothBattery={handleOpenSystemBluetoothBattery}
+          onOpenLocationSettings={handleOpenLocationSettings}
+          autoConnectEnabled={autoConnectEnabled}
+          onToggleAutoConnect={() => setAutoConnectEnabled((p) => !p)}
+          odometerFactor={odometerFactor}
+          onChangeOdometerFactor={setOdometerFactor}
+          feedbackMsg={feedbackMsg}
+        />
+
         {/* 1. Bluetooth Dropdown + Refresh + Main Connect/Disconnect Button */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-center">
           <div className="lg:col-span-7">
@@ -480,38 +531,11 @@ export default function App() {
           onRefreshDiagnostics={refreshDiagnostics}
         />
 
-        {/* 4. Bottom Collapsible Drawer: Android Settings & Blackbox .TXT */}
-        <BlackboxDiagnosticsPanel
-          setupStatus={setupStatus}
-          deviceCompat={deviceCompat}
-          snapshot={snapshot}
-          diagnostics={diagnostics}
-          onRefreshDiagnostics={refreshDiagnostics}
-          onRequestPermissions={handleRequestPermissions}
-          onOpenDevSettings={handleOpenDevSettings}
-          onRequestBatteryWhitelist={handleRequestBatteryWhitelist}
-          onOpenSystemBluetoothBattery={handleOpenSystemBluetoothBattery}
-          onOpenLocationSettings={handleOpenLocationSettings}
-          autoConnectEnabled={autoConnectEnabled}
-          onToggleAutoConnect={() => setAutoConnectEnabled((p) => !p)}
-          odometerFactor={odometerFactor}
-          onChangeOdometerFactor={setOdometerFactor}
-          feedbackMsg={feedbackMsg}
-        />
-
         {/* Clean Signature Footer */}
-        <footer className="pt-3 border-t border-slate-800/80 flex items-center justify-center sm:justify-start">
-          <div className="flex items-center gap-3">
-            <img
-              src={OFFICIAL_LOGO_SRC}
-              alt="PitStop GNSS Pro"
-              className="h-7 w-auto object-contain mix-blend-lighten select-none shrink-0"
-              referrerPolicy="no-referrer"
-            />
-            <span className="font-medium text-xs text-slate-400">
-              PitStop-Sports · Desenvolvido por Márlon Zill · {APP_VERSION}
-            </span>
-          </div>
+        <footer className="pt-3 border-t border-slate-800/80 flex items-center justify-center">
+          <span className="font-medium text-xs text-slate-400">
+            PitStop-Sports · Desenvolvido por Márlon Zill
+          </span>
         </footer>
       </main>
     </div>

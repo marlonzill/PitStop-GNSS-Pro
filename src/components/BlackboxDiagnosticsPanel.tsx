@@ -5,12 +5,12 @@ import {
   Bluetooth,
   Check,
   CheckCircle2,
-  ChevronDown,
   FileDown,
   MapPin,
   ShieldCheck,
   Smartphone,
   Wrench,
+  X,
   Zap,
 } from 'lucide-react';
 import type {
@@ -22,6 +22,8 @@ import type {
 import { exportFullReportTxt } from '../utils/reportExporter';
 
 interface BlackboxDiagnosticsPanelProps {
+  isOpen: boolean;
+  onClose: () => void;
   setupStatus: AndroidSetupStatus;
   deviceCompat: DeviceCompatibilityInfo | null;
   snapshot: GnssTelemetrySnapshot;
@@ -40,6 +42,8 @@ interface BlackboxDiagnosticsPanelProps {
 }
 
 export const BlackboxDiagnosticsPanel: React.FC<BlackboxDiagnosticsPanelProps> = ({
+  isOpen,
+  onClose,
   setupStatus,
   deviceCompat,
   snapshot,
@@ -56,8 +60,11 @@ export const BlackboxDiagnosticsPanel: React.FC<BlackboxDiagnosticsPanelProps> =
   onChangeOdometerFactor,
   feedbackMsg,
 }) => {
-  const [isOpen, setIsOpen] = useState(false);
   const [exportFeedback, setExportFeedback] = useState<string | null>(null);
+
+  if (!isOpen) {
+    return null;
+  }
 
   const sdkInt = deviceCompat?.sdkInt ?? 35;
   const manufacturer = deviceCompat?.manufacturer || 'Android';
@@ -85,29 +92,32 @@ export const BlackboxDiagnosticsPanel: React.FC<BlackboxDiagnosticsPanelProps> =
     return 'text-slate-400';
   };
 
+  const allEvents = diagnostics?.events ?? [];
+  const visibleEvents = allEvents.slice(0, 30);
+
   return (
-    <section className="rounded-xl bg-[#111827] border border-slate-800 overflow-hidden">
-      <button
-        type="button"
-        aria-expanded={isOpen}
-        onClick={() => setIsOpen((prev) => !prev)}
-        className="w-full min-h-[50px] px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-slate-800/30 transition-colors cursor-pointer"
-      >
+    <section
+      aria-label="Configurações Android e Caixa-Preta"
+      className="rounded-xl bg-[#111827] border border-slate-700/90 overflow-hidden shadow-xl"
+    >
+      <div className="px-4 py-3 bg-[#0E1420] border-b border-slate-800 flex items-center justify-between gap-3">
         <div className="flex items-center gap-2.5 min-w-0">
           <Wrench className="w-4 h-4 text-[#DC2626] shrink-0" />
           <span className="font-display text-sm font-bold text-white truncate">
-            Configurações Android &amp; Caixa-Preta .TXT
+            Configurações Android &amp; Caixa-Preta (.TXT)
           </span>
         </div>
-        <ChevronDown
-          className={`w-4 h-4 text-slate-400 transition-transform duration-200 shrink-0 ${
-            isOpen ? 'rotate-180' : ''
-          }`}
-        />
-      </button>
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="Fechar configurações"
+          className="min-h-[34px] min-w-[34px] rounded-lg bg-[#111827] border border-slate-800 hover:border-slate-600 text-slate-300 hover:text-white flex items-center justify-center transition-colors cursor-pointer shrink-0"
+        >
+          <X className="w-4 h-4" />
+        </button>
+      </div>
 
-      {isOpen && (
-        <div className="px-4 pb-4 pt-3 border-t border-slate-800 space-y-3">
+      <div className="px-4 pb-4 pt-3 space-y-3">
           {/* Device & OS Summary Line */}
           <div className="flex items-center gap-2 text-xs text-slate-300 font-mono">
             <Smartphone className="w-4 h-4 text-slate-400 shrink-0" />
@@ -333,7 +343,7 @@ export const BlackboxDiagnosticsPanel: React.FC<BlackboxDiagnosticsPanelProps> =
           )}
 
           {/* Compact Blackbox Metrics Strip */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs">
             <div className="rounded-lg bg-[#0B0F17] border border-slate-800 px-3 py-2">
               <div className="text-[11px] text-slate-400">Garmin RX / Android</div>
               <div className="font-mono font-bold text-white tabular-nums mt-0.5">
@@ -354,6 +364,16 @@ export const BlackboxDiagnosticsPanel: React.FC<BlackboxDiagnosticsPanelProps> =
               </div>
             </div>
             <div className="rounded-lg bg-[#0B0F17] border border-slate-800 px-3 py-2">
+              <div className="text-[11px] text-slate-400">Corrompidos (Checksum)</div>
+              <div
+                className={`font-mono font-bold tabular-nums mt-0.5 ${
+                  (diagnostics?.corruptedPackets ?? 0) > 0 ? 'text-rose-400' : 'text-white'
+                }`}
+              >
+                {diagnostics?.corruptedPackets ?? 0}
+              </div>
+            </div>
+            <div className="col-span-2 sm:col-span-1 rounded-lg bg-[#0B0F17] border border-slate-800 px-3 py-2">
               <div className="text-[11px] text-slate-400">Watchdog SPP</div>
               <div className="font-mono font-bold text-emerald-400 tabular-nums mt-0.5">
                 {diagnostics ? `${diagnostics.watchdogTimeoutMs} ms` : '10000 ms'}
@@ -380,18 +400,25 @@ export const BlackboxDiagnosticsPanel: React.FC<BlackboxDiagnosticsPanelProps> =
             )}
           </button>
 
-          {/* Complete Session Event History */}
+          {/* Complete Session Event History (inline without internal scrollbar) */}
           <div className="rounded-lg bg-[#070A10] border border-slate-800 p-3">
-            <div className="text-[11px] font-semibold text-slate-400 mb-2">
-              Histórico Completo da Sessão ({diagnostics?.events.length ?? 0})
+            <div className="flex items-center justify-between gap-2 mb-2">
+              <div className="text-[11px] font-semibold text-slate-400">
+                Histórico da Sessão ({allEvents.length})
+              </div>
+              {allEvents.length > visibleEvents.length && (
+                <div className="text-[10px] text-slate-500">
+                  Últimos {visibleEvents.length} (todos no .TXT)
+                </div>
+              )}
             </div>
-            <div className="max-h-48 overflow-y-auto rally-scroll space-y-1.5 font-mono text-[11px]">
-              {!diagnostics || diagnostics.events.length === 0 ? (
+            <div className="space-y-1.5 font-mono text-[11px]">
+              {visibleEvents.length === 0 ? (
                 <div className="text-slate-500 py-2 text-center">
                   Nenhum evento registrado nesta sessão.
                 </div>
               ) : (
-                diagnostics.events.map((ev, idx) => (
+                visibleEvents.map((ev, idx) => (
                   <div
                     key={`${ev.timestamp}-${idx}`}
                     className="border-b border-slate-900 pb-1 last:border-b-0 break-words"
@@ -404,8 +431,7 @@ export const BlackboxDiagnosticsPanel: React.FC<BlackboxDiagnosticsPanelProps> =
               )}
             </div>
           </div>
-        </div>
-      )}
+      </div>
     </section>
   );
 };

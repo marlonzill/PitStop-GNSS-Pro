@@ -54,13 +54,14 @@ public class GnssForegroundService extends Service {
 
     private static final String CHANNEL_ID = "pitstop_gnss_channel";
     private static final int NOTIFICATION_ID = 1042;
-    private static final String APP_VERSION = "v2.1.0";
+    private static final String APP_VERSION = "v2.3.0";
     private static final UUID SPP_UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB");
     private static final double KNOTS_TO_MPS = 0.514444444;
 
-    // Kinematic sanity filter constants (anti-spike protection)
+    // Kinematic sanity filter & stale initial buffer protection
     private static final double MAX_VALID_SPEED_KMH = 260.0;
     private static final double MAX_VALID_SPEED_MPS = MAX_VALID_SPEED_KMH / 3.6;
+    private static final long STALE_PACKET_MAX_AGE_MS = 1500L;
 
     // Passive 10-second Watchdog & 250ms foreground UI throttle
     private static final long WATCHDOG_TIMEOUT_MS = 10000L;
@@ -93,6 +94,7 @@ public class GnssForegroundService extends Service {
         public final double androidInjectHz;
         public final long maxPacketGapMs;
         public final long droppedPackets;
+        public final long corruptedPackets;
         public final long ggaPackets;
         public final long rmcPackets;
         public final long filteredSpikes;
@@ -107,6 +109,7 @@ public class GnssForegroundService extends Service {
             double androidInjectHz,
             long maxPacketGapMs,
             long droppedPackets,
+            long corruptedPackets,
             long ggaPackets,
             long rmcPackets,
             long filteredSpikes,
@@ -120,6 +123,7 @@ public class GnssForegroundService extends Service {
             this.androidInjectHz = androidInjectHz;
             this.maxPacketGapMs = maxPacketGapMs;
             this.droppedPackets = droppedPackets;
+            this.corruptedPackets = corruptedPackets;
             this.ggaPackets = ggaPackets;
             this.rmcPackets = rmcPackets;
             this.filteredSpikes = filteredSpikes;
@@ -155,6 +159,7 @@ public class GnssForegroundService extends Service {
         public final long ggaPackets;
         public final long rmcPackets;
         public final long droppedPackets;
+        public final long corruptedPackets;
 
         public TelemetrySnapshot(
             String connectionState,
@@ -181,7 +186,8 @@ public class GnssForegroundService extends Service {
             int glonassSatsInUse,
             long ggaPackets,
             long rmcPackets,
-            long droppedPackets
+            long droppedPackets,
+            long corruptedPackets
         ) {
             this.connectionState = connectionState;
             this.deviceName = deviceName;
@@ -208,6 +214,7 @@ public class GnssForegroundService extends Service {
             this.ggaPackets = ggaPackets;
             this.rmcPackets = rmcPackets;
             this.droppedPackets = droppedPackets;
+            this.corruptedPackets = corruptedPackets;
         }
     }
 
@@ -225,10 +232,13 @@ public class GnssForegroundService extends Service {
     private static volatile long maxPacketGapMs = 0L;
     private static volatile long prevPositionPacketMs = 0L;
     private static final AtomicLong droppedDelayedPackets = new AtomicLong(0L);
+    private static final AtomicLong corruptedChecksumPackets = new AtomicLong(0L);
     private static final AtomicLong ggaPacketCount = new AtomicLong(0L);
     private static final AtomicLong rmcPacketCount = new AtomicLong(0L);
     private static final AtomicLong filteredSpikeCount = new AtomicLong(0L);
     private static volatile long lastSpikeLogTimeMs = 0L;
+    private static volatile long lastCorruptLogTimeMs = 0L;
+    private static volatile long lastStaleLogTimeMs = 0L;
 
     // Persistent accumulated GGA + RMC state
     private static volatile double lastLat = Double.NaN;
@@ -282,10 +292,13 @@ public class GnssForegroundService extends Service {
             maxPacketGapMs = 0L;
             prevPositionPacketMs = 0L;
             droppedDelayedPackets.set(0L);
+            corruptedChecksumPackets.set(0L);
             ggaPacketCount.set(0L);
             rmcPacketCount.set(0L);
             filteredSpikeCount.set(0L);
             lastSpikeLogTimeMs = 0L;
+            lastCorruptLogTimeMs = 0L;
+            lastStaleLogTimeMs = 0L;
             resetAccumulatedState();
         }
     }
@@ -355,6 +368,7 @@ public class GnssForegroundService extends Service {
             injectHz,
             maxGap,
             droppedDelayedPackets.get(),
+            corruptedChecksumPackets.get(),
             ggaPacketCount.get(),
             rmcPacketCount.get(),
             filteredSpikeCount.get(),
@@ -409,7 +423,8 @@ public class GnssForegroundService extends Service {
             lastGlonassSats,
             ggaPacketCount.get(),
             rmcPacketCount.get(),
-            droppedDelayedPackets.get()
+            droppedDelayedPackets.get(),
+            corruptedChecksumPackets.get()
         );
     }
 
@@ -735,11 +750,25 @@ public class GnssForegroundService extends Service {
                     }
 
                     String trimmed = line.trim();
-                    if (!trimmed.startsWith("$")) {
+                    if (trimmed.isEmpty()) {
                         continue;
                     }
 
                     long nowMs = System.currentTimeMillis();
+
+                    // Rule 1: Strict NMEA Checksum (XOR) Validation before any parsing
+                    if (!isValidNmeaChecksum(trimmed)) {
+                        long totalCorrupt = corruptedChecksumPackets.incrementAndGet();
+                        if (nowMs - lastCorruptLogTimeMs > 2000L) {
+                            lastCorruptLogTimeMs = nowMs;
+                            logBlackboxEvent(
+                                "DROP",
+                                "Pacote NMEA corrompido rejeitado (Checksum XOR inválido). Total: " + totalCorrupt
+                            );
+                        }
+                        continue;
+                    }
+
                     lastPacketTimeMs = nowMs;
 
                     processNmeaLine(trimmed, nowMs);
@@ -762,6 +791,28 @@ public class GnssForegroundService extends Service {
         }, "PitStop-FGS-NMEA-10Hz");
         readerThread.setPriority(Thread.MAX_PRIORITY);
         readerThread.start();
+    }
+
+    private static boolean isValidNmeaChecksum(String sentence) {
+        if (sentence == null) return false;
+        int len = sentence.length();
+        if (len < 6 || sentence.charAt(0) != '$') return false;
+        // Reject merged/concatenated sentences on the same line
+        if (sentence.indexOf('$', 1) != -1) return false;
+
+        int starIdx = sentence.indexOf('*');
+        if (starIdx <= 1 || starIdx + 3 != len) return false;
+
+        int hi = Character.digit(sentence.charAt(starIdx + 1), 16);
+        int lo = Character.digit(sentence.charAt(starIdx + 2), 16);
+        if (hi < 0 || lo < 0) return false;
+        int expected = (hi << 4) | lo;
+
+        int xor = 0;
+        for (int i = 1; i < starIdx; i++) {
+            xor ^= (sentence.charAt(i) & 0xFF);
+        }
+        return xor == expected;
     }
 
     private void processNmeaLine(String sentence, long nowMs) {
@@ -787,7 +838,17 @@ public class GnssForegroundService extends Service {
 
     private void handleGgaSentence(String[] parts, long nowMs) {
         if (!parts[1].isEmpty()) {
-            updateGnssTimestamp(parts[1], nowMs);
+            long epoch = parseGnssUtcEpochMs(parts[1], nowMs);
+            if (epoch > 0L) {
+                long packetAgeMs = nowMs - epoch;
+                if (packetAgeMs > STALE_PACKET_MAX_AGE_MS) {
+                    droppedDelayedPackets.incrementAndGet();
+                    logStalePacketDropped("GGA antigo de buffer descartado (idade: " + packetAgeMs + " ms > 1500 ms).", nowMs);
+                    return;
+                }
+                lastGnssEpochMs = epoch;
+                lastGnssTime = formatLocalTimeMs(epoch);
+            }
         }
 
         int qual = lastFixQuality;
@@ -848,7 +909,17 @@ public class GnssForegroundService extends Service {
             parseNmeaDate(parts[9]);
         }
         if (!parts[1].isEmpty()) {
-            updateGnssTimestamp(parts[1], nowMs);
+            long epoch = parseGnssUtcEpochMs(parts[1], nowMs);
+            if (epoch > 0L) {
+                long packetAgeMs = nowMs - epoch;
+                if (packetAgeMs > STALE_PACKET_MAX_AGE_MS) {
+                    droppedDelayedPackets.incrementAndGet();
+                    logStalePacketDropped("RMC antigo de buffer descartado (idade: " + packetAgeMs + " ms > 1500 ms).", nowMs);
+                    return;
+                }
+                lastGnssEpochMs = epoch;
+                lastGnssTime = formatLocalTimeMs(epoch);
+            }
         }
 
         if ("A".equals(parts[2])) {
@@ -993,8 +1064,8 @@ public class GnssForegroundService extends Service {
         } catch (NumberFormatException ignored) {}
     }
 
-    private void updateGnssTimestamp(String rawUtc, long nowMs) {
-        if (rawUtc == null || rawUtc.length() < 6) return;
+    private long parseGnssUtcEpochMs(String rawUtc, long nowMs) {
+        if (rawUtc == null || rawUtc.length() < 6) return -1L;
         try {
             int hh = Integer.parseInt(rawUtc.substring(0, 2));
             int mm = Integer.parseInt(rawUtc.substring(2, 4));
@@ -1026,10 +1097,10 @@ public class GnssForegroundService extends Service {
                 if (epoch - nowMs > 43200000L) epoch -= 86400000L;
                 else if (nowMs - epoch > 43200000L) epoch += 86400000L;
             }
-
-            lastGnssEpochMs = epoch;
-            lastGnssTime = formatLocalTimeMs(epoch);
-        } catch (Exception ignored) {}
+            return epoch;
+        } catch (Exception ignored) {
+            return -1L;
+        }
     }
 
     private static String formatLocalTimeMs(long epochMs) {
@@ -1043,8 +1114,23 @@ public class GnssForegroundService extends Service {
         }
     }
 
+    private void logStalePacketDropped(String msg, long nowMs) {
+        if (nowMs - lastStaleLogTimeMs > 2000L) {
+            lastStaleLogTimeMs = nowMs;
+            logBlackboxEvent("DROP", msg);
+        }
+    }
+
     private void injectMockLocation(long nowMs) {
         if (Double.isNaN(lastLat) || Double.isNaN(lastLon) || lastLat == 0.0) return;
+
+        // Rule 2 safety guard: reject stale packet (> 1500 ms) before injecting Mock Location
+        if (lastGnssEpochMs > 0L && (nowMs - lastGnssEpochMs) > STALE_PACKET_MAX_AGE_MS) {
+            long ageMs = nowMs - lastGnssEpochMs;
+            droppedDelayedPackets.incrementAndGet();
+            logStalePacketDropped("Injeção Mock bloqueada para pacote antigo (" + ageMs + " ms > 1500 ms).", nowMs);
+            return;
+        }
 
         // Kinematic Sanity Filter #1: reject impossible speeds (> 260 km/h)
         if ((lastSpeedMs * 3.6) > MAX_VALID_SPEED_KMH) {

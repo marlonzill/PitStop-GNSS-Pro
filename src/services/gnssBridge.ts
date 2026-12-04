@@ -192,6 +192,7 @@ class GnssBridgeService {
       androidInjectHz: snap.updateRateHz,
       maxPacketGapMs: this.simMaxGapMs,
       droppedPackets: snap.droppedPackets,
+      corruptedPackets: snap.corruptedPackets,
       ggaPackets: snap.ggaPackets,
       rmcPackets: snap.rmcPackets,
       filteredSpikes: 0,

@@ -34,6 +34,7 @@ export interface GnssTelemetrySnapshot {
   ggaPackets: number;
   rmcPackets: number;
   droppedPackets: number;
+  corruptedPackets: number;
 }
 
 export interface AndroidSetupStatus {
@@ -69,6 +70,7 @@ export interface BlackboxDiagnostics {
   androidInjectHz: number;
   maxPacketGapMs: number;
   droppedPackets: number;
+  corruptedPackets: number;
   ggaPackets: number;
   rmcPackets: number;
   filteredSpikes: number;

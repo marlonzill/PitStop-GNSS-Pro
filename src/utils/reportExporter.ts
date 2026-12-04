@@ -26,7 +26,7 @@ export function buildClipboardTelemetryText(snapshot: GnssTelemetrySnapshot): st
     `Separação Geoidal: ${snapshot.geoidSeparationM.toFixed(2)} m`,
     `Precisão Horizontal: HDOP ${snapshot.hdop.toFixed(2)} · ±${snapshot.accuracyM.toFixed(1)} m`,
     `Satélites em Uso: ${snapshot.totalSatsInUse} (GPS: ${snapshot.gpsSatsInUse} | GLONASS: ${snapshot.glonassSatsInUse})`,
-    `Pacotes GGA: ${snapshot.ggaPackets} | RMC: ${snapshot.rmcPackets} | Descartados: ${snapshot.droppedPackets}`,
+    `Pacotes GGA: ${snapshot.ggaPackets} | RMC: ${snapshot.rmcPackets} | Descartados: ${snapshot.droppedPackets} | Corrompidos: ${snapshot.corruptedPackets}`,
   ].join('\n');
 }
 
@@ -48,7 +48,8 @@ export function buildFullReportText(
     `Taxa Recebida Garmin: ${diagnostics ? diagnostics.garminRxHz.toFixed(1) : '0.0'} Hz`,
     `Taxa Injetada Android: ${diagnostics ? diagnostics.androidInjectHz.toFixed(1) : '0.0'} Hz`,
     `Intervalo Máximo entre Pacotes: ${diagnostics?.maxPacketGapMs ?? 0} ms`,
-    `Pacotes Atrasados Descartados: ${diagnostics?.droppedPackets ?? snapshot.droppedPackets}`,
+    `Pacotes Atrasados Descartados (>1500 ms): ${diagnostics?.droppedPackets ?? snapshot.droppedPackets}`,
+    `Pacotes Corrompidos Rejeitados (Checksum): ${diagnostics?.corruptedPackets ?? snapshot.corruptedPackets}`,
     `Picos Cinemáticos Filtrados (>260 km/h): ${diagnostics?.filteredSpikes ?? 0}`,
     `Status Watchdog SPP: Ativo (${diagnostics?.watchdogTimeoutMs ?? 10000} ms)`,
     '',

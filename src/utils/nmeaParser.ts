@@ -3,6 +3,7 @@ import type { GnssTelemetrySnapshot } from '../types/gnss';
 const KNOTS_TO_MPS = 0.514444444;
 const MAX_VALID_SPEED_KMH = 260.0;
 const MAX_VALID_SPEED_MPS = MAX_VALID_SPEED_KMH / 3.6;
+const STALE_PACKET_MAX_AGE_MS = 1500;
 
 export function computeNmeaChecksum(bodyWithoutDollarOrStar: string): string {
   let xor = 0;
@@ -16,6 +17,27 @@ export function buildNmeaSentence(body: string): string {
   const cleanBody = body.startsWith('$') ? body.slice(1) : body;
   const checksum = computeNmeaChecksum(cleanBody);
   return `$${cleanBody}*${checksum}`;
+}
+
+/**
+ * Strict NMEA-0183 XOR checksum validator:
+ * - Must begin with '$' and contain no concatenated '$'
+ * - Must end with '*' followed by exactly 2 hex characters
+ * - XOR of all characters between '$' and '*' must match the 2 hex digits
+ */
+export function validateNmeaChecksum(sentence: string): boolean {
+  const trimmed = sentence.trim();
+  if (trimmed.length < 6 || !trimmed.startsWith('$')) return false;
+  if (trimmed.indexOf('$', 1) !== -1) return false;
+
+  const starIdx = trimmed.indexOf('*');
+  if (starIdx <= 1 || starIdx + 3 !== trimmed.length) return false;
+
+  const provided = trimmed.slice(starIdx + 1, starIdx + 3).toUpperCase();
+  if (!/^[0-9A-F]{2}$/.test(provided)) return false;
+
+  const payload = trimmed.slice(1, starIdx);
+  return computeNmeaChecksum(payload) === provided;
 }
 
 export function formatDecimalCoord(value: number | null): string {
@@ -78,6 +100,7 @@ export function createInitialTelemetrySnapshot(): GnssTelemetrySnapshot {
     ggaPackets: 0,
     rmcPackets: 0,
     droppedPackets: 0,
+    corruptedPackets: 0,
   };
 }
 
@@ -132,12 +155,12 @@ export class NmeaStreamParser {
     }
   }
 
-  private parseGnssUtc(rawUtc: string, nowMs: number) {
-    if (!rawUtc || rawUtc.length < 6) return;
+  private parseGnssUtcEpochMs(rawUtc: string, nowMs: number): number | null {
+    if (!rawUtc || rawUtc.length < 6) return null;
     const hh = Number.parseInt(rawUtc.slice(0, 2), 10);
     const mm = Number.parseInt(rawUtc.slice(2, 4), 10);
     const ss = Number.parseInt(rawUtc.slice(4, 6), 10);
-    if ([hh, mm, ss].some(Number.isNaN)) return;
+    if ([hh, mm, ss].some(Number.isNaN)) return null;
 
     let ms = 0;
     const dotIdx = rawUtc.indexOf('.');
@@ -157,16 +180,21 @@ export class NmeaStreamParser {
       if (epoch - nowMs > 43_200_000) epoch -= 86_400_000;
       else if (nowMs - epoch > 43_200_000) epoch += 86_400_000;
     }
-    this.lastGnssEpochMs = epoch;
-    this.snap.gnssTime = formatLocalTimeMs(epoch);
+    return epoch;
   }
 
   ingestSentence(rawSentence: string, nowMs = Date.now()) {
     const trimmed = rawSentence.trim();
-    if (!trimmed.startsWith('$')) return;
+    if (!trimmed) return;
+
+    // Rule 1: Strict XOR Checksum validation before parsing any field
+    if (!validateNmeaChecksum(trimmed)) {
+      this.snap.corruptedPackets += 1;
+      return;
+    }
 
     const starIdx = trimmed.indexOf('*');
-    const content = starIdx !== -1 ? trimmed.slice(1, starIdx) : trimmed.slice(1);
+    const content = trimmed.slice(1, starIdx);
     const fields = content.split(',');
     const header = (fields[0] || '').toUpperCase();
     const talker = header.slice(0, 2);
@@ -186,7 +214,16 @@ export class NmeaStreamParser {
         }
       }
       if (fields[1]) {
-        this.parseGnssUtc(fields[1], nowMs);
+        const epoch = this.parseGnssUtcEpochMs(fields[1], nowMs);
+        if (epoch !== null) {
+          // Rule 2: Discard stale buffered packets (> 1500 ms)
+          if (nowMs - epoch > STALE_PACKET_MAX_AGE_MS) {
+            this.snap.droppedPackets += 1;
+            return;
+          }
+          this.lastGnssEpochMs = epoch;
+          this.snap.gnssTime = formatLocalTimeMs(epoch);
+        }
       }
       if (fields[2] === 'A') {
         this.snap.hasFix = true;
@@ -212,6 +249,10 @@ export class NmeaStreamParser {
         if (!Number.isNaN(bearing)) {
           this.snap.bearingDeg = ((bearing % 360) + 360) % 360;
         }
+        this.snap.injectedTime = formatLocalTimeMs(nowMs);
+        if (this.lastGnssEpochMs > 0) {
+          this.snap.mockLatencyMs = Math.max(0, nowMs - this.lastGnssEpochMs);
+        }
       } else if (fields[2] === 'V') {
         this.snap.hasFix = false;
         this.snap.fixQuality = 0;
@@ -220,7 +261,16 @@ export class NmeaStreamParser {
     } else if (type === 'GGA') {
       this.snap.ggaPackets += 1;
       if (fields[1]) {
-        this.parseGnssUtc(fields[1], nowMs);
+        const epoch = this.parseGnssUtcEpochMs(fields[1], nowMs);
+        if (epoch !== null) {
+          // Rule 2: Discard stale buffered packets (> 1500 ms)
+          if (nowMs - epoch > STALE_PACKET_MAX_AGE_MS) {
+            this.snap.droppedPackets += 1;
+            return;
+          }
+          this.lastGnssEpochMs = epoch;
+          this.snap.gnssTime = formatLocalTimeMs(epoch);
+        }
       }
       const qual = Number.parseInt(fields[6], 10);
       if (!Number.isNaN(qual)) {

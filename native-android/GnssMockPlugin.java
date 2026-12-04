@@ -114,6 +114,7 @@ public class GnssMockPlugin extends Plugin implements GnssForegroundService.Tele
         res.put("ggaPackets", snap.ggaPackets);
         res.put("rmcPackets", snap.rmcPackets);
         res.put("droppedPackets", snap.droppedPackets);
+        res.put("corruptedPackets", snap.corruptedPackets);
         return res;
     }
 
@@ -133,6 +134,7 @@ public class GnssMockPlugin extends Plugin implements GnssForegroundService.Tele
         res.put("androidInjectHz", snap.androidInjectHz);
         res.put("maxPacketGapMs", snap.maxPacketGapMs);
         res.put("droppedPackets", snap.droppedPackets);
+        res.put("corruptedPackets", snap.corruptedPackets);
         res.put("ggaPackets", snap.ggaPackets);
         res.put("rmcPackets", snap.rmcPackets);
         res.put("filteredSpikes", snap.filteredSpikes);
