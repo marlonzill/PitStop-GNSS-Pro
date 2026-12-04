@@ -92,4 +92,19 @@ if (fs.existsSync(stylesPath)) {
   }
 }
 
-console.log('Android GnssForegroundService, GnssMockPlugin, MainActivity StatusBar/Insets, and manifest patched successfully.');
+// 4. Sync Android APK versionName & versionCode from package.json
+const appBuildGradlePath = path.join(androidDir, 'app/build.gradle');
+const pkgPath = path.resolve('package.json');
+if (fs.existsSync(appBuildGradlePath) && fs.existsSync(pkgPath)) {
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+  const verStr = String(pkg.version || '2.1.0');
+  const [maj = '2', min = '1', pat = '0'] = verStr.split('.');
+  const versionCode = Number(maj) * 10000 + Number(min) * 100 + Number(pat);
+
+  let gradle = fs.readFileSync(appBuildGradlePath, 'utf8');
+  gradle = gradle.replace(/versionCode\s+\d+/, `versionCode ${versionCode}`);
+  gradle = gradle.replace(/versionName\s+"[^"]+"/, `versionName "${verStr}"`);
+  fs.writeFileSync(appBuildGradlePath, gradle, 'utf8');
+}
+
+console.log('Android GnssForegroundService, GnssMockPlugin, MainActivity StatusBar/Insets, version, and manifest patched successfully.');

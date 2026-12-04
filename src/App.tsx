@@ -14,6 +14,7 @@ import type {
   GnssTelemetrySnapshot,
 } from './types/gnss';
 import { createInitialTelemetrySnapshot } from './utils/nmeaParser';
+import { APP_VERSION } from './version';
 
 const OFFICIAL_LOGO_SRC =
   '/assets/aistudio/seedream-5.0-flash_Using_the_exact_layout_metallic_chrome_and_crimson_red_typography_style_and_pure-0_fdd5a4e6.jpg';
@@ -424,6 +425,12 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2.5 shrink-0">
+            <span className="font-mono text-xs tabular-nums text-slate-400 whitespace-nowrap">
+              {APP_VERSION}
+            </span>
+            <span aria-hidden="true" className="text-slate-700 text-xs">
+              ·
+            </span>
             <span className="font-mono text-xs tabular-nums text-slate-300 whitespace-nowrap">
               {connectionState === 'reconnecting'
                 ? 'Reconectando'
@@ -502,7 +509,7 @@ export default function App() {
               referrerPolicy="no-referrer"
             />
             <span className="font-medium text-xs text-slate-400">
-              PitStop-Sports · Desenvolvido por Márlon Zill
+              PitStop-Sports · Desenvolvido por Márlon Zill · {APP_VERSION}
             </span>
           </div>
         </footer>

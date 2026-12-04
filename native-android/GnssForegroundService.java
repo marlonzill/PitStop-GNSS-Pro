@@ -54,6 +54,7 @@ public class GnssForegroundService extends Service {
 
     private static final String CHANNEL_ID = "pitstop_gnss_channel";
     private static final int NOTIFICATION_ID = 1042;
+    private static final String APP_VERSION = "v2.1.0";
     private static final UUID SPP_UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB");
     private static final double KNOTS_TO_MPS = 0.514444444;
 
@@ -588,7 +589,7 @@ public class GnssForegroundService extends Service {
     private void startConnectionAsync(String address) {
         disconnectInternal(true);
         resetSessionMetrics();
-        logBlackboxEvent("CONNECT", "Iniciando conexão SPP readLine() com " + address + " (Watchdog 10000ms).");
+        logBlackboxEvent("CONNECT", "PitStop GNSS Pro " + APP_VERSION + ": iniciando conexão SPP readLine() com " + address + " (Watchdog 10000ms).");
 
         BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
         if (adapter == null) {

@@ -1,5 +1,6 @@
 import type { BlackboxDiagnostics, GnssTelemetrySnapshot } from '../types/gnss';
 import { degToCardinal, formatDecimalCoord } from './nmeaParser';
+import { APP_VERSION } from '../version';
 
 export function buildClipboardTelemetryText(snapshot: GnssTelemetrySnapshot): string {
   const hasPos = snapshot.latitude !== null && snapshot.longitude !== null;
@@ -34,7 +35,7 @@ export function buildFullReportText(
   diagnostics: BlackboxDiagnostics | null
 ): string {
   const lines: string[] = [
-    '=== PITSTOP GNSS PRO · RELATÓRIO TÉCNICO & CAIXA-PRETA ===',
+    `=== PITSTOP GNSS PRO ${APP_VERSION} · RELATÓRIO TÉCNICO & CAIXA-PRETA ===`,
     `Data/Hora Local: ${new Date().toLocaleString('pt-BR')}`,
     `Aparelho: ${diagnostics?.deviceModel || 'Não identificado'}`,
     `Versão Android: ${diagnostics?.androidVersion || 'Não identificada'}`,
