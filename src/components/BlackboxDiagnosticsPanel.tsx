@@ -1,143 +1,92 @@
 import React, { useState } from 'react';
-import { Activity, Check, ChevronDown, FileDown } from 'lucide-react';
-import type { BlackboxDiagnostics, ReceiverBatteryInfo } from '../types/gnss';
+import {
+  AlertTriangle,
+  BatteryCharging,
+  Bluetooth,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  FileDown,
+  MapPin,
+  ShieldCheck,
+  Smartphone,
+  Wrench,
+  Zap,
+} from 'lucide-react';
+import type {
+  AndroidSetupStatus,
+  BlackboxDiagnostics,
+  DeviceCompatibilityInfo,
+  GnssTelemetrySnapshot,
+} from '../types/gnss';
+import { exportFullReportTxt } from '../utils/reportExporter';
 
 interface BlackboxDiagnosticsPanelProps {
+  setupStatus: AndroidSetupStatus;
+  deviceCompat: DeviceCompatibilityInfo | null;
+  snapshot: GnssTelemetrySnapshot;
   diagnostics: BlackboxDiagnostics | null;
-  staticHoldEnabled?: boolean;
-  receiverBattery?: ReceiverBatteryInfo | null;
+  onRefreshDiagnostics: () => Promise<void>;
+  onRequestPermissions: () => void;
+  onOpenDevSettings: () => void;
+  onRequestBatteryWhitelist: () => void;
+  onOpenSystemBluetoothBattery: () => void;
+  onOpenLocationSettings: () => void;
+  autoConnectEnabled: boolean;
+  onToggleAutoConnect: () => void;
+  odometerFactor: number;
+  onChangeOdometerFactor: (factor: number) => void;
+  feedbackMsg: string | null;
 }
 
 export const BlackboxDiagnosticsPanel: React.FC<BlackboxDiagnosticsPanelProps> = ({
+  setupStatus,
+  deviceCompat,
+  snapshot,
   diagnostics,
-  staticHoldEnabled = false,
-  receiverBattery = null,
+  onRefreshDiagnostics,
+  onRequestPermissions,
+  onOpenDevSettings,
+  onRequestBatteryWhitelist,
+  onOpenSystemBluetoothBattery,
+  onOpenLocationSettings,
+  autoConnectEnabled,
+  onToggleAutoConnect,
+  odometerFactor,
+  onChangeOdometerFactor,
+  feedbackMsg,
 }) => {
   const [isOpen, setIsOpen] = useState(false);
   const [exportFeedback, setExportFeedback] = useState<string | null>(null);
 
-  const buildReportText = (): string => {
-    const watchdogLabel = diagnostics ? `${diagnostics.watchdogTimeoutMs} ms` : '3000 ms';
-    const staticHoldLabel = staticHoldEnabled ? 'Ativo (Trava < 1,2 km/h após 2,0s)' : 'Desativado';
-    const modeLabel = diagnostics?.isBackgroundMode ? 'Segundo Plano Puro' : 'Primeiro Plano';
+  const sdkInt = deviceCompat?.sdkInt ?? 35;
+  const manufacturer = deviceCompat?.manufacturer || 'Android';
+  const brandFormatted = manufacturer.charAt(0).toUpperCase() + manufacturer.slice(1);
+  const modelName = deviceCompat?.model || diagnostics?.deviceModel || '';
+  const androidRelease = deviceCompat?.androidRelease || '';
+  const isLegacyAndroid = sdkInt <= 30;
+  const systemLocationOff = deviceCompat ? !deviceCompat.systemLocationEnabled : false;
 
-    const batPct = receiverBattery?.percent ?? diagnostics?.receiverBatteryPercent ?? null;
-    const batStatus = receiverBattery?.status ?? diagnostics?.receiverBatteryStatus ?? 'unknown';
-    const batLow = receiverBattery?.isLow ?? diagnostics?.receiverBatteryLow ?? false;
-    const batSource = receiverBattery?.source || diagnostics?.receiverBatterySource || '';
-    const tempC = receiverBattery?.temperatureC ?? diagnostics?.receiverTempC ?? null;
-    const tempSuffix = tempC !== null && !Number.isNaN(tempC) ? ` · Temp ${tempC.toFixed(0)}°C` : '';
-    const sourceSuffix = batSource ? ` via ${batSource}` : '';
-
-    let batteryReportLine = 'Não informada pelo receptor';
-    if (batLow) {
-      batteryReportLine = `ALERTA BATERIA BAIXA (${batPct !== null ? `${batPct}%` : 'Flag Low Battery'}${sourceSuffix}${tempSuffix}) - Conectar 12V`;
-    } else if (batPct !== null) {
-      batteryReportLine = `${batPct}% · Carga OK (${batSource || 'Bluetooth/NMEA'}${tempSuffix})`;
-    } else if (batStatus === 'ok') {
-      batteryReportLine = `OK · Carga Normal (${batSource || '$PGRMT'}${tempSuffix})`;
-    }
-
-    const lines: string[] = [
-      '=== PITSTOP GNSS PRO · RELATÓRIO CAIXA-PRETA ===',
-      `Data/Hora: ${new Date().toLocaleString('pt-BR')}`,
-      `Aparelho: ${diagnostics?.deviceModel || 'Não identificado'}`,
-      `Versão Android: ${diagnostics?.androidVersion || 'Não identificada'}`,
-      `Bateria Garmin / Receptor GNSS: ${batteryReportLine}`,
-      `Taxa Recebida Garmin: ${diagnostics ? diagnostics.garminRxHz.toFixed(1) : '0.0'} Hz`,
-      `Taxa Injetada Android: ${diagnostics ? diagnostics.androidInjectHz.toFixed(1) : '0.0'} Hz`,
-      `Intervalo Máximo entre Pacotes: ${diagnostics?.maxPacketGapMs ?? 0} ms`,
-      `Pacotes Atrasados Descartados: ${diagnostics?.droppedPackets ?? 0}`,
-      `Status Watchdog SPP: Ativo (${watchdogLabel})`,
-      `Status Static Hold: ${staticHoldLabel}`,
-      `Modo de Execução: ${modeLabel}`,
-      '',
-      '--- Histórico Completo de Eventos e Erros ---',
-    ];
-
-    if (!diagnostics || diagnostics.events.length === 0) {
-      lines.push('Nenhum evento ou erro registrado na sessão.');
-    } else {
-      for (const ev of diagnostics.events) {
-        lines.push(`[${ev.timestamp}] [${ev.type}] ${ev.message}`);
-      }
-    }
-    return lines.join('\n');
-  };
-
-  const showTempFeedback = (msg: string) => {
-    setExportFeedback(msg);
-    window.setTimeout(() => setExportFeedback(null), 3000);
-  };
-
-  const downloadBlobAndCopy = async (report: string) => {
+  const handleExportReport = async () => {
     try {
-      const blob = new Blob([report], { type: 'text/plain;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = 'pitstop-gnss-diagnostico.txt';
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      await onRefreshDiagnostics();
+      const result = await exportFullReportTxt(snapshot, diagnostics);
+      setExportFeedback(result === 'shared' ? 'Relatório .TXT enviado!' : 'Relatório .TXT salvo!');
+      window.setTimeout(() => setExportFeedback(null), 2500);
     } catch {
-      // Ignore Blob download restrictions in constrained WebViews
+      // User cancelled native share sheet
     }
-
-    try {
-      if (typeof navigator !== 'undefined' && navigator.clipboard) {
-        await navigator.clipboard.writeText(report);
-      }
-    } catch {
-      // Ignore clipboard restrictions
-    }
-
-    showTempFeedback('Arquivo .TXT salvo e copiado!');
   };
 
-  const handleExportTxtReport = async () => {
-    const report = buildReportText();
-    const fileName = 'pitstop-gnss-diagnostico.txt';
-
-    if (
-      typeof navigator !== 'undefined' &&
-      typeof navigator.share === 'function' &&
-      typeof File !== 'undefined'
-    ) {
-      const file = new File([report], fileName, { type: 'text/plain' });
-      const canShareFiles =
-        typeof navigator.canShare !== 'function' || navigator.canShare({ files: [file] });
-
-      if (canShareFiles) {
-        try {
-          await navigator.share({
-            files: [file],
-            title: 'Diagnóstico PitStop GNSS Pro',
-          });
-          showTempFeedback('Relatório .TXT enviado!');
-          return;
-        } catch (err) {
-          if (err instanceof Error && err.name === 'AbortError') {
-            return;
-          }
-          // Fall through to Blob download + clipboard fallback
-        }
-      }
-    }
-
-    await downloadBlobAndCopy(report);
-  };
-
-  const getEventBadgeColor = (type: string) => {
+  const getEventColor = (type: string) => {
     if (type === 'ERROR' || type === 'FIX_LOST') return 'text-rose-400';
     if (type === 'WATCHDOG' || type === 'FALLBACK' || type === 'DROP') return 'text-amber-400';
-    if (type === 'CONNECT' || type === 'BATTERY') return 'text-emerald-400';
+    if (type === 'CONNECT') return 'text-emerald-400';
     return 'text-slate-400';
   };
 
   return (
-    <section className="rounded-2xl bg-[#111827] border border-slate-800/90 overflow-hidden">
+    <section className="rounded-xl bg-[#111827] border border-slate-800 overflow-hidden">
       <button
         type="button"
         aria-expanded={isOpen}
@@ -145,9 +94,9 @@ export const BlackboxDiagnosticsPanel: React.FC<BlackboxDiagnosticsPanelProps> =
         className="w-full min-h-[50px] px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-slate-800/30 transition-colors cursor-pointer"
       >
         <div className="flex items-center gap-2.5 min-w-0">
-          <Activity className="w-4 h-4 text-[#DC2626] shrink-0" />
+          <Wrench className="w-4 h-4 text-[#DC2626] shrink-0" />
           <span className="font-display text-sm font-bold text-white truncate">
-            Diagnóstico &amp; Caixa-Preta
+            Configurações Android &amp; Caixa-Preta .TXT
           </span>
         </div>
         <ChevronDown
@@ -158,65 +107,265 @@ export const BlackboxDiagnosticsPanel: React.FC<BlackboxDiagnosticsPanelProps> =
       </button>
 
       {isOpen && (
-        <div className="px-4 pb-4 pt-2.5 border-t border-slate-800/80 space-y-3">
-          {/* Device & OS Info */}
-          <div className="rounded-xl bg-[#0B0F17] border border-slate-800 px-3.5 py-2.5 space-y-0.5">
-            <div className="text-[11px] text-slate-400">Aparelho &amp; Sistema</div>
-            <div className="text-xs font-semibold text-white truncate">
-              {diagnostics ? diagnostics.deviceModel : '--'}
-            </div>
-            <div className="font-mono text-[11px] text-slate-400 truncate">
-              {diagnostics ? diagnostics.androidVersion : '--'}
+        <div className="px-4 pb-4 pt-3 border-t border-slate-800 space-y-3">
+          {/* Device & OS Summary Line */}
+          <div className="flex items-center gap-2 text-xs text-slate-300 font-mono">
+            <Smartphone className="w-4 h-4 text-slate-400 shrink-0" />
+            <span className="truncate">
+              {brandFormatted} {modelName}
+              {androidRelease ? ` · Android ${androidRelease} (API ${sdkInt})` : ''}
+            </span>
+          </div>
+
+          {/* 1-Tap Android Optimization Shortcuts */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={onRequestPermissions}
+              className="min-h-[46px] px-3.5 py-2 rounded-lg bg-[#0B0F17] border border-slate-800 hover:border-slate-700 flex items-center justify-between gap-2 text-left transition-colors cursor-pointer"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <ShieldCheck className="w-4 h-4 text-slate-300 shrink-0" />
+                <span className="text-xs font-semibold text-slate-100 truncate">
+                  Permissões Bluetooth &amp; GPS
+                </span>
+              </div>
+              <span
+                className={`flex items-center gap-1 text-[11px] font-semibold whitespace-nowrap shrink-0 ${
+                  setupStatus.bluetoothPermission && setupStatus.locationPermission
+                    ? 'text-emerald-400'
+                    : 'text-rose-400'
+                }`}
+              >
+                {setupStatus.bluetoothPermission && setupStatus.locationPermission ? (
+                  <>
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    OK
+                  </>
+                ) : (
+                  <>
+                    <AlertTriangle className="w-3.5 h-3.5" />
+                    Solicitar
+                  </>
+                )}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onOpenDevSettings}
+              className="min-h-[46px] px-3.5 py-2 rounded-lg bg-[#0B0F17] border border-slate-800 hover:border-slate-700 flex items-center justify-between gap-2 text-left transition-colors cursor-pointer"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <Wrench className="w-4 h-4 text-slate-300 shrink-0" />
+                <span className="text-xs font-semibold text-slate-100 truncate">
+                  Opções do Desenvolvedor (Mock)
+                </span>
+              </div>
+              <span
+                className={`flex items-center gap-1 text-[11px] font-semibold whitespace-nowrap shrink-0 ${
+                  setupStatus.mockLocationEnabled ? 'text-emerald-400' : 'text-rose-400'
+                }`}
+              >
+                {setupStatus.mockLocationEnabled ? (
+                  <>
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    Ativo
+                  </>
+                ) : (
+                  <>
+                    <AlertTriangle className="w-3.5 h-3.5" />
+                    Configurar
+                  </>
+                )}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onRequestBatteryWhitelist}
+              className="min-h-[46px] px-3.5 py-2 rounded-lg bg-[#0B0F17] border border-slate-800 hover:border-slate-700 flex items-center justify-between gap-2 text-left transition-colors cursor-pointer"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <BatteryCharging className="w-4 h-4 text-[#EF4444] shrink-0" />
+                <span className="text-xs font-semibold text-slate-100 truncate">
+                  Liberar Bateria do App
+                </span>
+              </div>
+              <span
+                className={`flex items-center gap-1 text-[11px] font-semibold whitespace-nowrap shrink-0 ${
+                  setupStatus.batteryOptimizationIgnored ? 'text-emerald-400' : 'text-amber-400'
+                }`}
+              >
+                {setupStatus.batteryOptimizationIgnored ? (
+                  <>
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    Liberada
+                  </>
+                ) : (
+                  <>
+                    <AlertTriangle className="w-3.5 h-3.5" />
+                    Liberar
+                  </>
+                )}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onOpenSystemBluetoothBattery}
+              className="min-h-[46px] px-3.5 py-2 rounded-lg bg-[#0B0F17] border border-slate-800 hover:border-[#DC2626]/70 flex items-center justify-between gap-2 text-left transition-colors cursor-pointer"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <Bluetooth className="w-4 h-4 text-sky-400 shrink-0" />
+                <span className="text-xs font-semibold text-slate-100 truncate">
+                  Liberar Bateria do Bluetooth do Sistema
+                </span>
+              </div>
+              <span className="text-[11px] font-semibold text-sky-400 whitespace-nowrap shrink-0">
+                Abrir
+              </span>
+            </button>
+
+            {(isLegacyAndroid || systemLocationOff) && (
+              <button
+                type="button"
+                onClick={onOpenLocationSettings}
+                className={`sm:col-span-2 min-h-[46px] px-3.5 py-2 rounded-lg border flex items-center justify-between gap-2 text-left transition-colors cursor-pointer ${
+                  systemLocationOff
+                    ? 'bg-rose-950/50 border-rose-500/80 hover:border-rose-400'
+                    : 'bg-[#0B0F17] border-slate-800 hover:border-slate-700'
+                }`}
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <MapPin
+                    className={`w-4 h-4 shrink-0 ${
+                      systemLocationOff ? 'text-rose-400' : 'text-emerald-400'
+                    }`}
+                  />
+                  <span className="text-xs font-semibold text-white truncate">
+                    Localização do Sistema (Android 9–11 · Obrigatório para Bluetooth SPP)
+                  </span>
+                </div>
+                <span
+                  className={`text-[11px] font-semibold whitespace-nowrap shrink-0 ${
+                    systemLocationOff ? 'text-rose-400' : 'text-emerald-400'
+                  }`}
+                >
+                  {systemLocationOff ? 'Ativar GPS' : 'Ativo'}
+                </span>
+              </button>
+            )}
+          </div>
+
+          {/* Auto-connect + Odometer Factor */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <button
+              type="button"
+              role="switch"
+              aria-checked={autoConnectEnabled}
+              onClick={onToggleAutoConnect}
+              className="min-h-[46px] px-3.5 py-2 rounded-lg bg-[#0B0F17] border border-slate-800 hover:border-slate-700 flex items-center justify-between gap-2 text-left transition-colors cursor-pointer"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <Zap
+                  className={`w-4 h-4 shrink-0 ${
+                    autoConnectEnabled ? 'text-emerald-400' : 'text-slate-500'
+                  }`}
+                />
+                <span className="text-xs font-semibold text-slate-200 truncate">
+                  Conectar ao Abrir o App
+                </span>
+              </div>
+              <div
+                className={`w-10 h-5 rounded-full p-0.5 transition-colors shrink-0 ${
+                  autoConnectEnabled ? 'bg-emerald-500' : 'bg-slate-700'
+                }`}
+              >
+                <div
+                  className={`w-4 h-4 rounded-full bg-white shadow transition-transform ${
+                    autoConnectEnabled ? 'translate-x-5' : 'translate-x-0'
+                  }`}
+                />
+              </div>
+            </button>
+
+            <div className="min-h-[46px] px-3.5 py-2 rounded-lg bg-[#0B0F17] border border-slate-800 flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-slate-200 truncate">
+                Aferição Odômetro
+              </span>
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  aria-label="Diminuir fator do odômetro em 0.001"
+                  onClick={() =>
+                    onChangeOdometerFactor(
+                      Math.max(0.8, Math.round((odometerFactor - 0.001) * 1000) / 1000)
+                    )
+                  }
+                  className="min-h-[34px] min-w-[34px] rounded-md bg-[#111827] border border-slate-700 hover:border-[#DC2626] text-sm font-bold text-white flex items-center justify-center cursor-pointer"
+                >
+                  -
+                </button>
+                <span className="min-w-[58px] text-center font-mono text-xs font-bold text-white tabular-nums">
+                  {odometerFactor.toFixed(3)}
+                </span>
+                <button
+                  type="button"
+                  aria-label="Aumentar fator do odômetro em 0.001"
+                  onClick={() =>
+                    onChangeOdometerFactor(
+                      Math.min(1.2, Math.round((odometerFactor + 0.001) * 1000) / 1000)
+                    )
+                  }
+                  className="min-h-[34px] min-w-[34px] rounded-md bg-[#111827] border border-slate-700 hover:border-[#DC2626] text-sm font-bold text-white flex items-center justify-center cursor-pointer"
+                >
+                  +
+                </button>
+              </div>
             </div>
           </div>
 
-          {/* 4 Blackbox Telemetry Metrics */}
-          <div className="grid grid-cols-2 gap-2">
-            <div className="rounded-xl bg-[#0B0F17] border border-slate-800 p-3">
-              <div className="text-[11px] text-slate-400">Garmin RX vs Android</div>
-              <div className="font-mono text-sm font-bold text-white tabular-nums mt-0.5">
-                <span className="text-emerald-400">
-                  {diagnostics ? diagnostics.garminRxHz.toFixed(1) : '0.0'}
-                </span>
-                <span className="text-slate-500 mx-1">/</span>
-                <span className="text-sky-400">
-                  {diagnostics ? diagnostics.androidInjectHz.toFixed(1) : '0.0'}
-                </span>
-                <span className="text-[11px] text-slate-400 ml-1">Hz</span>
+          {feedbackMsg && (
+            <p className="text-xs text-slate-300 bg-[#0B0F17] border border-slate-800 rounded-lg px-3 py-2">
+              {feedbackMsg}
+            </p>
+          )}
+
+          {/* Compact Blackbox Metrics Strip */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+            <div className="rounded-lg bg-[#0B0F17] border border-slate-800 px-3 py-2">
+              <div className="text-[11px] text-slate-400">Garmin RX / Android</div>
+              <div className="font-mono font-bold text-white tabular-nums mt-0.5">
+                {diagnostics ? diagnostics.garminRxHz.toFixed(1) : '0.0'} /{' '}
+                {diagnostics ? diagnostics.androidInjectHz.toFixed(1) : '0.0'} Hz
               </div>
             </div>
-
-            <div className="rounded-xl bg-[#0B0F17] border border-slate-800 p-3">
-              <div className="text-[11px] text-slate-400">Intervalo Máx. Pacote</div>
-              <div
-                className={`font-mono text-sm font-bold tabular-nums mt-0.5 ${
-                  (diagnostics?.maxPacketGapMs ?? 0) > 1000 ? 'text-amber-400' : 'text-white'
-                }`}
-              >
+            <div className="rounded-lg bg-[#0B0F17] border border-slate-800 px-3 py-2">
+              <div className="text-[11px] text-slate-400">Intervalo Máx.</div>
+              <div className="font-mono font-bold text-white tabular-nums mt-0.5">
                 {diagnostics ? `${diagnostics.maxPacketGapMs} ms` : '0 ms'}
               </div>
             </div>
-
-            <div className="rounded-xl bg-[#0B0F17] border border-slate-800 p-3">
-              <div className="text-[11px] text-slate-400">Pacotes Descartados</div>
-              <div className="font-mono text-sm font-bold text-white tabular-nums mt-0.5">
-                {diagnostics ? diagnostics.droppedPackets : 0}
+            <div className="rounded-lg bg-[#0B0F17] border border-slate-800 px-3 py-2">
+              <div className="text-[11px] text-slate-400">Picos Filtrados</div>
+              <div className="font-mono font-bold text-white tabular-nums mt-0.5">
+                {diagnostics?.filteredSpikes ?? 0}
               </div>
             </div>
-
-            <div className="rounded-xl bg-[#0B0F17] border border-slate-800 p-3">
+            <div className="rounded-lg bg-[#0B0F17] border border-slate-800 px-3 py-2">
               <div className="text-[11px] text-slate-400">Watchdog SPP</div>
-              <div className="font-mono text-sm font-bold text-emerald-400 tabular-nums mt-0.5">
+              <div className="font-mono font-bold text-emerald-400 tabular-nums mt-0.5">
                 {diagnostics ? `${diagnostics.watchdogTimeoutMs} ms` : '3000 ms'}
               </div>
             </div>
           </div>
 
-          {/* Save / Share .TXT Report CTA */}
+          {/* Save Full .TXT Report CTA */}
           <button
             type="button"
-            onClick={handleExportTxtReport}
-            className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl bg-[#0B0F17] border border-slate-700 hover:border-[#DC2626] text-xs font-semibold text-white flex items-center justify-center gap-2 transition-colors cursor-pointer"
+            onClick={handleExportReport}
+            className="w-full min-h-[44px] px-3.5 py-2.5 rounded-lg bg-[#0B0F17] border border-slate-700 hover:border-[#DC2626] text-xs font-semibold text-white flex items-center justify-center gap-2 transition-colors cursor-pointer"
           >
             {exportFeedback ? (
               <>
@@ -226,20 +375,20 @@ export const BlackboxDiagnosticsPanel: React.FC<BlackboxDiagnosticsPanelProps> =
             ) : (
               <>
                 <FileDown className="w-4 h-4 text-[#DC2626] shrink-0" />
-                <span>Salvar / Enviar Relatório (.TXT)</span>
+                <span>Salvar Relatório Completo (.TXT)</span>
               </>
             )}
           </button>
 
-          {/* Timestamped Event History */}
-          <div className="rounded-xl bg-[#070A10] border border-slate-800 p-3">
+          {/* Complete Session Event History */}
+          <div className="rounded-lg bg-[#070A10] border border-slate-800 p-3">
             <div className="text-[11px] font-semibold text-slate-400 mb-2">
-              Histórico de Eventos ({diagnostics?.events.length ?? 0})
+              Histórico Completo da Sessão ({diagnostics?.events.length ?? 0})
             </div>
-            <div className="max-h-40 overflow-y-auto rally-scroll space-y-1.5 font-mono text-[11px]">
+            <div className="max-h-48 overflow-y-auto rally-scroll space-y-1.5 font-mono text-[11px]">
               {!diagnostics || diagnostics.events.length === 0 ? (
                 <div className="text-slate-500 py-2 text-center">
-                  Nenhum evento registrado ainda nesta sessão.
+                  Nenhum evento registrado nesta sessão.
                 </div>
               ) : (
                 diagnostics.events.map((ev, idx) => (
@@ -248,9 +397,7 @@ export const BlackboxDiagnosticsPanel: React.FC<BlackboxDiagnosticsPanelProps> =
                     className="border-b border-slate-900 pb-1 last:border-b-0 break-words"
                   >
                     <span className="text-slate-500 tabular-nums">{ev.timestamp}</span>{' '}
-                    <span className={`font-bold ${getEventBadgeColor(ev.type)}`}>
-                      [{ev.type}]
-                    </span>{' '}
+                    <span className={`font-bold ${getEventColor(ev.type)}`}>[{ev.type}]</span>{' '}
                     <span className="text-slate-300">{ev.message}</span>
                   </div>
                 ))

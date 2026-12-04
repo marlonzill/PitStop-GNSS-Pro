@@ -24,21 +24,10 @@
   padding-top: max(env(safe-area-inset-top), 28px);
 }
 
-.pb-safe {
-  padding-bottom: max(env(safe-area-inset-bottom), 48px);
-}
-
 .pb-safe-main {
-  padding-bottom: calc(6.5rem + max(env(safe-area-inset-bottom), 48px));
+  padding-bottom: max(env(safe-area-inset-bottom), 40px);
 }
 
-@media (min-width: 768px) {
-  .pb-safe-main {
-    padding-bottom: 2rem;
-  }
-}
-
-/* Custom sleek dark scrollbar for NMEA terminal & satellite table */
 .rally-scroll::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -56,4 +45,3 @@
 .rally-scroll::-webkit-scrollbar-thumb:hover {
   background: #DC2626;
 }
-

@@ -1,7 +1,3 @@
-export type GnssConstellation = 'GPS' | 'GLONASS' | 'GALILEO' | 'BEIDOU' | 'SBAS';
-
-export type GnssFixMode = 'Sem Fix' | '2D' | '3D' | 'DGPS' | 'RTK';
-
 export interface BluetoothDeviceInfo {
   name: string;
   address: string;
@@ -10,66 +6,33 @@ export interface BluetoothDeviceInfo {
   maxRateHz?: number;
 }
 
-export interface SatelliteInfo {
-  id: number;
-  prn: string;
-  system: GnssConstellation;
-  elevation: number;
-  azimuth: number;
-  snr: number;
-  inUse: boolean;
-}
+export type ConnectionState = 'disconnected' | 'connecting' | 'connected' | 'reconnecting';
 
-export type ReceiverBatteryStatus = 'unknown' | 'ok' | 'low';
-
-export interface ReceiverBatteryInfo {
-  percent: number | null;
-  status: ReceiverBatteryStatus;
-  isLow: boolean;
-  source: string;
-  temperatureC: number | null;
-  updatedAtMs: number;
-}
-
-export interface GnssTelemetry {
-  speedKmh: number;
-  rawSpeedKmh: number;
-  updateRateHz: number;
-  utcTime: string;
-  localTime: string;
+export interface GnssTelemetrySnapshot {
+  connectionState: ConnectionState;
   latitude: number | null;
   longitude: number | null;
-  altitudeM: number | null;
-  ellipsoidalAltitudeM: number | null;
-  geoidSeparationM: number | null;
-  accuracyM: number | null;
-  verticalAccuracyM: number | null;
-  hdop: number | null;
-  vdop: number | null;
-  pdop: number | null;
-  headingDeg: number | null;
-  headingCardinal: string;
-  satellitesInUse: number;
-  satellitesVisible: number;
-  modeLabel: string;
+  gnssTime: string;
+  injectedTime: string;
+  mockLatencyMs: number;
+  hasFix: boolean;
   fixQuality: number;
-  fixType: GnssFixMode;
-  constellationsActive: GnssConstellation[];
-  bytesPerSec: number;
-  staticHoldEngaged: boolean;
-  receiverBatteryPercent: number | null;
-  receiverBatteryStatus: ReceiverBatteryStatus;
-  receiverBatteryLow: boolean;
-  receiverBatterySource: string;
-  receiverTempC: number | null;
-}
-
-export interface NmeaLogEntry {
-  id: number;
-  timestamp: string;
-  sentence: string;
-  talker: string;
-  type: string;
+  fixQualityLabel: string;
+  updateRateHz: number;
+  speedKmh: number;
+  speedMps: number;
+  bearingDeg: number;
+  ellipsoidalAltitudeM: number;
+  orthometricAltitudeM: number;
+  geoidSeparationM: number;
+  hdop: number;
+  accuracyM: number;
+  totalSatsInUse: number;
+  gpsSatsInUse: number;
+  glonassSatsInUse: number;
+  ggaPackets: number;
+  rmcPackets: number;
+  droppedPackets: number;
 }
 
 export interface AndroidSetupStatus {
@@ -94,7 +57,7 @@ export interface DeviceCompatibilityInfo {
 
 export interface BlackboxEvent {
   timestamp: string;
-  type: 'CONNECT' | 'FALLBACK' | 'DISCONNECT' | 'WATCHDOG' | 'ERROR' | 'DROP' | 'FIX_LOST' | 'BATTERY' | string;
+  type: 'CONNECT' | 'FALLBACK' | 'DISCONNECT' | 'WATCHDOG' | 'ERROR' | 'DROP' | 'FIX_LOST' | string;
   message: string;
 }
 
@@ -105,16 +68,10 @@ export interface BlackboxDiagnostics {
   androidInjectHz: number;
   maxPacketGapMs: number;
   droppedPackets: number;
+  ggaPackets: number;
+  rmcPackets: number;
+  filteredSpikes: number;
   watchdogTimeoutMs: number;
   isBackgroundMode: boolean;
-  receiverBatteryPercent?: number | null;
-  receiverBatteryStatus?: ReceiverBatteryStatus;
-  receiverBatteryLow?: boolean;
-  receiverBatterySource?: string;
-  receiverTempC?: number | null;
   events: BlackboxEvent[];
 }
-
-export type ConnectionState = 'disconnected' | 'connecting' | 'connected' | 'reconnecting';
-
-export type ActiveTab = 'status' | 'satellites' | 'terminal';

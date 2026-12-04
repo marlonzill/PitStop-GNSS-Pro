@@ -1,9 +1,8 @@
-import type { GnssConstellation, GnssFixMode, GnssTelemetry, SatelliteInfo } from '../types/gnss';
+import type { GnssTelemetrySnapshot } from '../types/gnss';
 
 const KNOTS_TO_MPS = 0.514444444;
-const MPS_TO_KMH = 3.6;
-const STATIC_HOLD_THRESHOLD_KMH = 1.2;
-const STATIC_HOLD_DWELL_MS = 2000;
+const MAX_VALID_SPEED_KMH = 260.0;
+const MAX_VALID_SPEED_MPS = MAX_VALID_SPEED_KMH / 3.6;
 
 export function computeNmeaChecksum(bodyWithoutDollarOrStar: string): string {
   let xor = 0;
@@ -19,38 +18,9 @@ export function buildNmeaSentence(body: string): string {
   return `$${cleanBody}*${checksum}`;
 }
 
-export function validateNmeaChecksum(sentence: string): boolean {
-  const trimmed = sentence.trim();
-  if (!trimmed.startsWith('$')) return false;
-  const starIdx = trimmed.indexOf('*');
-  if (starIdx === -1) return true;
-  const payload = trimmed.slice(1, starIdx);
-  const provided = trimmed.slice(starIdx + 1, starIdx + 3).toUpperCase();
-  return computeNmeaChecksum(payload) === provided;
-}
-
-/**
- * Formats coordinate in IEEE-754 64-bit double precision with 8 full decimal places (~1.1 mm resolution).
- */
 export function formatDecimalCoord(value: number | null): string {
   if (value === null || Number.isNaN(value)) return '---.--------°';
   return `${value.toFixed(8)}°`;
-}
-
-export function formatDmsCoord(value: number | null, isLat: boolean): string {
-  if (value === null || Number.isNaN(value)) {
-    return isLat ? `--°--'--.--"N` : `---°--'--.--"E`;
-  }
-  const dir = isLat ? (value >= 0 ? 'N' : 'S') : value >= 0 ? 'E' : 'W';
-  const abs = Math.abs(value);
-  const deg = Math.floor(abs);
-  const minFloat = (abs - deg) * 60.0;
-  const min = Math.floor(minFloat);
-  const sec = (minFloat - min) * 60.0;
-  const degStr = isLat ? String(deg).padStart(2, '0') : String(deg).padStart(3, '0');
-  const minStr = String(min).padStart(2, '0');
-  const secStr = sec.toFixed(3).padStart(6, '0');
-  return `${degStr}°${minStr}'${secStr}"${dir}`;
 }
 
 export function degToCardinal(deg: number | null): string {
@@ -61,10 +31,6 @@ export function degToCardinal(deg: number | null): string {
   return dirs[index];
 }
 
-/**
- * Converts NMEA DDMM.MMMMMM / DDDMM.MMMMMM into pure 64-bit double decimal degrees
- * without intermediate float rounding.
- */
 function parseNmeaLatLon(coordStr: string, hemi: string): number | null {
   if (!coordStr || !hemi) return null;
   const raw = Number.parseFloat(coordStr);
@@ -76,167 +42,128 @@ function parseNmeaLatLon(coordStr: string, hemi: string): number | null {
   return decimal;
 }
 
-function parseUtcTime(rawTime: string): { utc: string; local: string } {
-  if (!rawTime || rawTime.length < 6) {
-    return { utc: '--:--:--', local: '--:--:--' };
-  }
-  const hh = parseInt(rawTime.slice(0, 2), 10);
-  const mm = parseInt(rawTime.slice(2, 4), 10);
-  const ss = parseInt(rawTime.slice(4, 6), 10);
-  if ([hh, mm, ss].some(Number.isNaN)) {
-    return { utc: '--:--:--', local: '--:--:--' };
-  }
-  const utc = `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}`;
-
-  const now = new Date();
-  const utcDate = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), hh, mm, ss));
-  const local = utcDate.toLocaleTimeString('pt-BR', {
-    hour12: false,
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-  });
-  return { utc, local };
+function formatLocalTimeMs(epochMs: number): string {
+  const d = new Date(epochMs);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  const ms = String(d.getMilliseconds()).padStart(3, '0');
+  return `${hh}:${mm}:${ss}.${ms}`;
 }
 
-function talkerToConstellation(talker: string, svId?: number): GnssConstellation {
-  if (talker === 'GL') return 'GLONASS';
-  if (talker === 'GA') return 'GALILEO';
-  if (talker === 'GB' || talker === 'BD') return 'BEIDOU';
-  if (svId !== undefined && svId >= 65 && svId <= 96) return 'GLONASS';
-  if (svId !== undefined && svId >= 33 && svId <= 64) return 'SBAS';
-  return 'GPS';
-}
-
-export function createInitialTelemetry(): GnssTelemetry {
+export function createInitialTelemetrySnapshot(): GnssTelemetrySnapshot {
   return {
-    speedKmh: 0,
-    rawSpeedKmh: 0,
-    updateRateHz: 0,
-    utcTime: '--:--:--',
-    localTime: '--:--:--',
+    connectionState: 'disconnected',
     latitude: null,
     longitude: null,
-    altitudeM: null,
-    ellipsoidalAltitudeM: null,
-    geoidSeparationM: null,
-    accuracyM: null,
-    verticalAccuracyM: null,
-    hdop: null,
-    vdop: null,
-    pdop: null,
-    headingDeg: null,
-    headingCardinal: '--',
-    satellitesInUse: 0,
-    satellitesVisible: 0,
-    modeLabel: 'AGUARDANDO',
+    gnssTime: '--:--:--.---',
+    injectedTime: '--:--:--.---',
+    mockLatencyMs: 0,
+    hasFix: false,
     fixQuality: 0,
-    fixType: 'Sem Fix',
-    constellationsActive: [],
-    bytesPerSec: 0,
-    staticHoldEngaged: false,
-    receiverBatteryPercent: null,
-    receiverBatteryStatus: 'unknown',
-    receiverBatteryLow: false,
-    receiverBatterySource: '',
-    receiverTempC: null,
+    fixQualityLabel: 'SEM FIX',
+    updateRateHz: 0,
+    speedKmh: 0,
+    speedMps: 0,
+    bearingDeg: 0,
+    ellipsoidalAltitudeM: 0,
+    orthometricAltitudeM: 0,
+    geoidSeparationM: 0,
+    hdop: 0,
+    accuracyM: 0,
+    totalSatsInUse: 0,
+    gpsSatsInUse: 0,
+    glonassSatsInUse: 0,
+    ggaPackets: 0,
+    rmcPackets: 0,
+    droppedPackets: 0,
   };
 }
 
 export class NmeaStreamParser {
-  private telemetry: GnssTelemetry = createInitialTelemetry();
-  private satellitesMap = new Map<string, SatelliteInfo>();
-  private activeIdsBySystem = new Map<GnssConstellation, Set<number>>();
-  private rmcTimestamps: number[] = [];
-  private byteWindow: Array<{ ts: number; bytes: number }> = [];
-
-  private staticHoldEnabled = false;
+  private snap: GnssTelemetrySnapshot = createInitialTelemetrySnapshot();
   private odometerFactor = 1.0;
-  private lowSpeedSinceMs: number | null = null;
-  private stableLat: number | null = null;
-  private stableLon: number | null = null;
-  private stableAltMsl: number | null = null;
-  private stableEllipsoidalAlt: number | null = null;
+  private rxStamps: number[] = [];
+  private gnssYear = -1;
+  private gnssMonth = -1;
+  private gnssDay = -1;
+  private lastGnssEpochMs = 0;
+  private gsaMode = 0;
 
-  setOptions(options: { staticHoldEnabled?: boolean; odometerFactor?: number }) {
-    if (typeof options.staticHoldEnabled === 'boolean') {
-      this.staticHoldEnabled = options.staticHoldEnabled;
-      if (!this.staticHoldEnabled) {
-        this.lowSpeedSinceMs = null;
-        this.telemetry.staticHoldEngaged = false;
-      }
-    }
-    if (typeof options.odometerFactor === 'number' && !Number.isNaN(options.odometerFactor)) {
-      this.odometerFactor = Math.max(0.8, Math.min(1.2, options.odometerFactor));
+  setOdometerFactor(factor: number) {
+    if (!Number.isNaN(factor)) {
+      this.odometerFactor = Math.max(0.8, Math.min(1.2, factor));
     }
   }
 
   reset() {
-    this.telemetry = createInitialTelemetry();
-    this.satellitesMap.clear();
-    this.activeIdsBySystem.clear();
-    this.rmcTimestamps = [];
-    this.byteWindow = [];
-    this.lowSpeedSinceMs = null;
-    this.stableLat = null;
-    this.stableLon = null;
-    this.stableAltMsl = null;
-    this.stableEllipsoidalAlt = null;
+    this.snap = createInitialTelemetrySnapshot();
+    this.rxStamps = [];
+    this.gnssYear = -1;
+    this.gnssMonth = -1;
+    this.gnssDay = -1;
+    this.lastGnssEpochMs = 0;
+    this.gsaMode = 0;
   }
 
-  private applyPositionWithStaticHold(lat: number, lon: number, nowMs: number) {
-    let engageHold = false;
-    if (this.staticHoldEnabled && this.telemetry.rawSpeedKmh < STATIC_HOLD_THRESHOLD_KMH) {
-      if (this.lowSpeedSinceMs === null) {
-        this.lowSpeedSinceMs = nowMs;
-      } else if (
-        this.stableLat !== null &&
-        this.stableLon !== null &&
-        nowMs - this.lowSpeedSinceMs >= STATIC_HOLD_DWELL_MS
-      ) {
-        engageHold = true;
-      }
+  getSnapshot(): GnssTelemetrySnapshot {
+    const cutoff = Date.now() - 1000;
+    while (this.rxStamps.length > 0 && this.rxStamps[0] <= cutoff) {
+      this.rxStamps.shift();
+    }
+    return {
+      ...this.snap,
+      updateRateHz: this.snap.hasFix ? this.rxStamps.length : 0,
+    };
+  }
+
+  private updateFixQualityLabel() {
+    if (this.snap.fixQuality <= 0) {
+      this.snap.fixQualityLabel = 'SEM FIX';
+    } else if (this.snap.fixQuality === 2) {
+      this.snap.fixQualityLabel = 'DGPS / SBAS';
+    } else if (this.snap.fixQuality === 4 || this.snap.fixQuality === 5) {
+      this.snap.fixQualityLabel = 'RTK';
+    } else if (this.gsaMode === 2) {
+      this.snap.fixQualityLabel = 'NORMAL 2D';
     } else {
-      this.lowSpeedSinceMs = null;
-    }
-
-    if (engageHold) {
-      this.telemetry.latitude = this.stableLat;
-      this.telemetry.longitude = this.stableLon;
-      this.telemetry.speedKmh = 0;
-      this.telemetry.staticHoldEngaged = true;
-    } else {
-      this.stableLat = lat;
-      this.stableLon = lon;
-      this.telemetry.latitude = lat;
-      this.telemetry.longitude = lon;
-      this.telemetry.speedKmh = this.telemetry.rawSpeedKmh;
-      this.telemetry.staticHoldEngaged = false;
+      this.snap.fixQualityLabel = 'NORMAL 3D';
     }
   }
 
-  private recomputeAccuracyMetrics() {
-    const hdop = this.telemetry.hdop;
-    if (hdop !== null) {
-      const multiplier = this.telemetry.fixQuality === 2 ? 1.8 : 2.5;
-      this.telemetry.accuracyM = Math.max(0.5, hdop * multiplier);
+  private parseGnssUtc(rawUtc: string, nowMs: number) {
+    if (!rawUtc || rawUtc.length < 6) return;
+    const hh = Number.parseInt(rawUtc.slice(0, 2), 10);
+    const mm = Number.parseInt(rawUtc.slice(2, 4), 10);
+    const ss = Number.parseInt(rawUtc.slice(4, 6), 10);
+    if ([hh, mm, ss].some(Number.isNaN)) return;
+
+    let ms = 0;
+    const dotIdx = rawUtc.indexOf('.');
+    if (dotIdx >= 0 && dotIdx + 1 < rawUtc.length) {
+      const frac = rawUtc.slice(dotIdx + 1).padEnd(3, '0').slice(0, 3);
+      const parsedMs = Number.parseInt(frac, 10);
+      if (!Number.isNaN(parsedMs)) ms = parsedMs;
     }
-    const vdop = this.telemetry.vdop ?? this.telemetry.hdop;
-    if (vdop !== null) {
-      this.telemetry.verticalAccuracyM = Math.max(0.5, vdop * 2.5);
+
+    const nowDate = new Date(nowMs);
+    const year = this.gnssYear > 0 ? this.gnssYear : nowDate.getUTCFullYear();
+    const month = this.gnssMonth > 0 ? this.gnssMonth - 1 : nowDate.getUTCMonth();
+    const day = this.gnssDay > 0 ? this.gnssDay : nowDate.getUTCDate();
+
+    let epoch = Date.UTC(year, month, day, hh, mm, ss, ms);
+    if (this.gnssYear <= 0) {
+      if (epoch - nowMs > 43_200_000) epoch -= 86_400_000;
+      else if (nowMs - epoch > 43_200_000) epoch += 86_400_000;
     }
+    this.lastGnssEpochMs = epoch;
+    this.snap.gnssTime = formatLocalTimeMs(epoch);
   }
 
-  ingestSentence(
-    rawSentence: string,
-    nowMs = Date.now()
-  ): {
-    telemetry: GnssTelemetry;
-    satellites: SatelliteInfo[];
-    talker: string;
-    type: string;
-  } {
+  ingestSentence(rawSentence: string, nowMs = Date.now()) {
     const trimmed = rawSentence.trim();
+    if (!trimmed.startsWith('$')) return;
+
     const starIdx = trimmed.indexOf('*');
     const content = starIdx !== -1 ? trimmed.slice(1, starIdx) : trimmed.slice(1);
     const fields = content.split(',');
@@ -244,304 +171,123 @@ export class NmeaStreamParser {
     const talker = header.slice(0, 2);
     const type = header.slice(2);
 
-    this.byteWindow.push({ ts: nowMs, bytes: trimmed.length + 2 });
-    const cutoff = nowMs - 1000;
-    while (this.byteWindow.length > 0 && this.byteWindow[0].ts < cutoff) {
-      this.byteWindow.shift();
-    }
-    const bytesSum = this.byteWindow.reduce((acc, item) => acc + item.bytes, 0);
-    this.telemetry.bytesPerSec = bytesSum;
-
     if (type === 'RMC') {
-      const timeObj = parseUtcTime(fields[1]);
-      if (fields[1]) {
-        this.telemetry.utcTime = timeObj.utc;
-        this.telemetry.localTime = timeObj.local;
-      }
-      const status = fields[2];
-      if (status === 'A') {
-        const knots = Number.parseFloat(fields[7]);
-        if (!Number.isNaN(knots)) {
-          const mps = Math.max(0, knots) * KNOTS_TO_MPS * this.odometerFactor;
-          this.telemetry.rawSpeedKmh = mps * MPS_TO_KMH;
+      this.snap.rmcPackets += 1;
+      const ddmmyy = fields[9] || '';
+      if (ddmmyy.length >= 6) {
+        const dd = Number.parseInt(ddmmyy.slice(0, 2), 10);
+        const mo = Number.parseInt(ddmmyy.slice(2, 4), 10);
+        const yy = Number.parseInt(ddmmyy.slice(4, 6), 10);
+        if (!Number.isNaN(dd) && !Number.isNaN(mo) && !Number.isNaN(yy)) {
+          this.gnssDay = dd;
+          this.gnssMonth = mo;
+          this.gnssYear = 2000 + yy;
         }
-
+      }
+      if (fields[1]) {
+        this.parseGnssUtc(fields[1], nowMs);
+      }
+      if (fields[2] === 'A') {
+        this.snap.hasFix = true;
+        if (this.snap.fixQuality === 0) {
+          this.snap.fixQuality = 1;
+          this.updateFixQualityLabel();
+        }
         const lat = parseNmeaLatLon(fields[3], fields[4]);
         const lon = parseNmeaLatLon(fields[5], fields[6]);
         if (lat !== null && lon !== null) {
-          this.applyPositionWithStaticHold(lat, lon, nowMs);
+          this.snap.latitude = lat;
+          this.snap.longitude = lon;
         }
-
-        const course = Number.parseFloat(fields[8]);
-        if (!Number.isNaN(course)) {
-          const normCourse = ((course % 360) + 360) % 360;
-          this.telemetry.headingDeg = normCourse;
-          this.telemetry.headingCardinal = degToCardinal(normCourse);
+        const knots = Number.parseFloat(fields[7]);
+        if (!Number.isNaN(knots)) {
+          const mps = Math.max(0, knots) * KNOTS_TO_MPS * this.odometerFactor;
+          if (mps <= MAX_VALID_SPEED_MPS) {
+            this.snap.speedMps = mps;
+            this.snap.speedKmh = mps * 3.6;
+          }
         }
-
-        this.rmcTimestamps.push(nowMs);
-        const hzCutoff = nowMs - 1000;
-        while (this.rmcTimestamps.length > 0 && this.rmcTimestamps[0] <= hzCutoff) {
-          this.rmcTimestamps.shift();
+        const bearing = Number.parseFloat(fields[8]);
+        if (!Number.isNaN(bearing)) {
+          this.snap.bearingDeg = ((bearing % 360) + 360) % 360;
         }
-        this.telemetry.updateRateHz = Math.min(30, this.rmcTimestamps.length);
+      } else if (fields[2] === 'V') {
+        this.snap.hasFix = false;
+        this.snap.fixQuality = 0;
+        this.updateFixQualityLabel();
       }
     } else if (type === 'GGA') {
-      const timeObj = parseUtcTime(fields[1]);
+      this.snap.ggaPackets += 1;
       if (fields[1]) {
-        this.telemetry.utcTime = timeObj.utc;
-        this.telemetry.localTime = timeObj.local;
+        this.parseGnssUtc(fields[1], nowMs);
       }
-
-      const fixQual = parseInt(fields[6], 10);
-      if (!Number.isNaN(fixQual)) {
-        this.telemetry.fixQuality = fixQual;
+      const qual = Number.parseInt(fields[6], 10);
+      if (!Number.isNaN(qual)) {
+        this.snap.fixQuality = qual;
+        this.snap.hasFix = qual > 0;
+        this.updateFixQualityLabel();
       }
-
-      const lat = parseNmeaLatLon(fields[2], fields[3]);
-      const lon = parseNmeaLatLon(fields[4], fields[5]);
-      if (lat !== null && lon !== null) {
-        this.applyPositionWithStaticHold(lat, lon, nowMs);
-        if (this.telemetry.fixQuality > 0) {
-          this.rmcTimestamps.push(nowMs);
-          const hzCutoff = nowMs - 1000;
-          while (this.rmcTimestamps.length > 0 && this.rmcTimestamps[0] <= hzCutoff) {
-            this.rmcTimestamps.shift();
-          }
-          this.telemetry.updateRateHz = Math.min(30, this.rmcTimestamps.length);
-        }
-      }
-
-      const satsInUse = parseInt(fields[7], 10);
+      const satsInUse = Number.parseInt(fields[7], 10);
       if (!Number.isNaN(satsInUse)) {
-        this.telemetry.satellitesInUse = satsInUse;
+        this.snap.totalSatsInUse = satsInUse;
       }
       const hdop = Number.parseFloat(fields[8]);
       if (!Number.isNaN(hdop)) {
-        this.telemetry.hdop = hdop;
+        this.snap.hdop = hdop;
+        const mult = this.snap.fixQuality === 2 ? 1.8 : 2.5;
+        this.snap.accuracyM = Math.max(0.5, hdop * mult);
       }
-
       const altMsl = Number.parseFloat(fields[9]);
       const geoidSep = Number.parseFloat(fields[11]);
       if (!Number.isNaN(altMsl)) {
         const sep = Number.isNaN(geoidSep) ? 0.0 : geoidSep;
-        const ellipsoidal = altMsl + sep;
-        if (this.telemetry.staticHoldEngaged && this.stableAltMsl !== null) {
-          this.telemetry.altitudeM = this.stableAltMsl;
-          this.telemetry.ellipsoidalAltitudeM = this.stableEllipsoidalAlt;
-        } else {
-          this.stableAltMsl = altMsl;
-          this.stableEllipsoidalAlt = ellipsoidal;
-          this.telemetry.altitudeM = altMsl;
-          this.telemetry.ellipsoidalAltitudeM = ellipsoidal;
-        }
-        if (!Number.isNaN(geoidSep)) {
-          this.telemetry.geoidSeparationM = geoidSep;
-        }
+        this.snap.orthometricAltitudeM = altMsl;
+        this.snap.geoidSeparationM = sep;
+        this.snap.ellipsoidalAltitudeM = altMsl + sep;
       }
 
-      this.recomputeAccuracyMetrics();
+      if (this.snap.hasFix) {
+        const lat = parseNmeaLatLon(fields[2], fields[3]);
+        const lon = parseNmeaLatLon(fields[4], fields[5]);
+        if (lat !== null && lon !== null) {
+          this.snap.latitude = lat;
+          this.snap.longitude = lon;
+        }
+        this.rxStamps.push(nowMs);
+        const cutoff = nowMs - 1000;
+        while (this.rxStamps.length > 0 && this.rxStamps[0] <= cutoff) {
+          this.rxStamps.shift();
+        }
+        this.snap.updateRateHz = this.rxStamps.length;
+        this.snap.injectedTime = formatLocalTimeMs(nowMs);
+        if (this.lastGnssEpochMs > 0) {
+          this.snap.mockLatencyMs = Math.max(0, nowMs - this.lastGnssEpochMs);
+        }
+      }
     } else if (type === 'GSA') {
-      const fixModeNum = parseInt(fields[2], 10);
-      let fixType: GnssFixMode = 'Sem Fix';
-      if (this.telemetry.fixQuality === 2) fixType = 'DGPS';
-      else if (this.telemetry.fixQuality === 4 || this.telemetry.fixQuality === 5) fixType = 'RTK';
-      else if (fixModeNum === 2) fixType = '2D';
-      else if (fixModeNum === 3) fixType = '3D';
-      this.telemetry.fixType = fixType;
-
-      const sysFromTalker = talkerToConstellation(talker);
-      const activeSet = new Set<number>();
+      const mode = Number.parseInt(fields[2], 10);
+      if (!Number.isNaN(mode)) {
+        this.gsaMode = mode;
+        this.updateFixQualityLabel();
+      }
+      let gps = 0;
+      let glonass = 0;
+      const sysId = fields.length >= 19 ? Number.parseInt(fields[18], 10) : -1;
       for (let i = 3; i <= 14; i++) {
-        const prn = parseInt(fields[i], 10);
-        if (!Number.isNaN(prn) && prn > 0) {
-          activeSet.add(prn);
+        const prn = Number.parseInt(fields[i], 10);
+        if (Number.isNaN(prn) || prn <= 0) continue;
+        if (talker === 'GL' || sysId === 2 || (prn >= 65 && prn <= 96)) {
+          glonass += 1;
+        } else if (talker === 'GP' || sysId === 1 || (prn >= 1 && prn <= 32)) {
+          gps += 1;
         }
       }
-      if (talker === 'GN') {
-        const systemId = parseInt(fields[18], 10);
-        const mappedSys: GnssConstellation =
-          systemId === 2 ? 'GLONASS' : systemId === 3 ? 'GALILEO' : systemId === 4 ? 'BEIDOU' : 'GPS';
-        this.activeIdsBySystem.set(mappedSys, activeSet);
-      } else {
-        this.activeIdsBySystem.set(sysFromTalker, activeSet);
-      }
-
-      const pdop = Number.parseFloat(fields[15]);
-      const hdop = Number.parseFloat(fields[16]);
-      const vdop = Number.parseFloat(fields[17]);
-      if (!Number.isNaN(pdop)) this.telemetry.pdop = pdop;
-      if (!Number.isNaN(hdop)) this.telemetry.hdop = hdop;
-      if (!Number.isNaN(vdop)) this.telemetry.vdop = vdop;
-
-      this.recomputeAccuracyMetrics();
-      this.syncSatellitesActiveFlags();
-    } else if (type === 'GSV') {
-      const system = talkerToConstellation(talker);
-      for (let i = 4; i + 3 < fields.length; i += 4) {
-        const id = parseInt(fields[i], 10);
-        const elevation = parseInt(fields[i + 1], 10);
-        const azimuth = parseInt(fields[i + 2], 10);
-        const snr = parseInt(fields[i + 3], 10);
-        if (Number.isNaN(id)) continue;
-
-        const satSys = talker === 'GP' && id >= 33 && id <= 64 ? 'SBAS' : system;
-        const key = `${satSys}-${id}`;
-        const prefix =
-          satSys === 'GLONASS'
-            ? 'R'
-            : satSys === 'GALILEO'
-              ? 'E'
-              : satSys === 'BEIDOU'
-                ? 'C'
-                : satSys === 'SBAS'
-                  ? 'S'
-                  : 'G';
-        const activeSet = this.activeIdsBySystem.get(satSys);
-        const inUse =
-          (activeSet?.has(id) ?? false) ||
-          (this.activeIdsBySystem.get('GPS')?.has(id) ?? false) ||
-          (satSys === 'SBAS' && !Number.isNaN(snr) && snr > 20);
-
-        this.satellitesMap.set(key, {
-          id,
-          prn: `${prefix}${String(id).padStart(2, '0')}`,
-          system: satSys,
-          elevation: Number.isNaN(elevation) ? 0 : elevation,
-          azimuth: Number.isNaN(azimuth) ? 0 : azimuth,
-          snr: Number.isNaN(snr) ? 0 : snr,
-          inUse,
-        });
-      }
-      this.telemetry.satellitesVisible = this.satellitesMap.size;
-    } else if (type === 'VTG') {
-      const course = Number.parseFloat(fields[1]);
-      if (!Number.isNaN(course)) {
-        const normCourse = ((course % 360) + 360) % 360;
-        this.telemetry.headingDeg = normCourse;
-        this.telemetry.headingCardinal = degToCardinal(normCourse);
-      }
-      const knots = Number.parseFloat(fields[5]);
-      if (!Number.isNaN(knots)) {
-        const mps = Math.max(0, knots) * KNOTS_TO_MPS * this.odometerFactor;
-        this.telemetry.rawSpeedKmh = mps * MPS_TO_KMH;
-        this.telemetry.speedKmh = this.telemetry.staticHoldEngaged ? 0 : this.telemetry.rawSpeedKmh;
-      } else {
-        const kmh = Number.parseFloat(fields[7]);
-        if (!Number.isNaN(kmh)) {
-          this.telemetry.rawSpeedKmh = Math.max(0, kmh) * this.odometerFactor;
-          this.telemetry.speedKmh = this.telemetry.staticHoldEngaged ? 0 : this.telemetry.rawSpeedKmh;
-        }
-      }
-    } else if (header === 'PGRMT') {
-      // Garmin Sensor Status: $PGRMT,<model>,<rom>,<rx_fail>,<stored_data>,<rtc_bat>,<osc>,<data>,<temp_C>,<cfg>
-      const powerFlag = (fields[5] || '').trim().toUpperCase();
-      const tempVal = Number.parseFloat((fields[8] || '').trim());
-      if (!Number.isNaN(tempVal) && tempVal >= -40 && tempVal <= 100) {
-        this.telemetry.receiverTempC = tempVal;
-      }
-
-      const numericMatch = powerFlag.match(/^(\d{1,3})%?$/);
-      if (numericMatch) {
-        const pct = Math.max(0, Math.min(100, Number.parseInt(numericMatch[1], 10)));
-        this.telemetry.receiverBatteryPercent = pct;
-        this.telemetry.receiverBatteryLow = pct < 20;
-        this.telemetry.receiverBatteryStatus = pct < 20 ? 'low' : 'ok';
-        this.telemetry.receiverBatterySource = '$PGRMT';
-      } else if (powerFlag === 'L' || powerFlag === 'LOW') {
-        this.telemetry.receiverBatteryLow = true;
-        this.telemetry.receiverBatteryStatus = 'low';
-        this.telemetry.receiverBatterySource = '$PGRMT';
-      } else if (powerFlag === 'R' || powerFlag === 'OK') {
-        this.telemetry.receiverBatteryLow =
-          this.telemetry.receiverBatteryPercent !== null && this.telemetry.receiverBatteryPercent < 20;
-        this.telemetry.receiverBatteryStatus = this.telemetry.receiverBatteryLow ? 'low' : 'ok';
-        if (!this.telemetry.receiverBatterySource) {
-          this.telemetry.receiverBatterySource = '$PGRMT';
-        }
-      }
-    } else if (header === 'PGRMB') {
-      // Garmin Beacon / Extended Power Status
-      for (let i = 1; i < fields.length; i++) {
-        const token = (fields[i] || '').trim().toUpperCase();
-        if (!token) continue;
-        const pctMatch = token.match(/^(?:BAT(?:TERY)?[=:]?)?(\d{1,3})%$/);
-        if (pctMatch) {
-          const pct = Math.max(0, Math.min(100, Number.parseInt(pctMatch[1], 10)));
-          this.telemetry.receiverBatteryPercent = pct;
-          this.telemetry.receiverBatteryLow = pct < 20;
-          this.telemetry.receiverBatteryStatus = pct < 20 ? 'low' : 'ok';
-          this.telemetry.receiverBatterySource = '$PGRMB';
-          break;
-        }
-        if (token === 'LOW' || token === 'LOW_BAT' || (i >= 6 && token === 'L')) {
-          this.telemetry.receiverBatteryLow = true;
-          this.telemetry.receiverBatteryStatus = 'low';
-          this.telemetry.receiverBatterySource = '$PGRMB';
-          break;
-        }
+      if (talker === 'GP' || sysId === 1) this.snap.gpsSatsInUse = gps;
+      else if (talker === 'GL' || sysId === 2) this.snap.glonassSatsInUse = glonass;
+      else if (talker === 'GN') {
+        if (gps > 0) this.snap.gpsSatsInUse = gps;
+        if (glonass > 0) this.snap.glonassSatsInUse = glonass;
       }
     }
-
-    this.updateModeLabel();
-
-    return {
-      telemetry: { ...this.telemetry },
-      satellites: this.getSortedSatellites(),
-      talker,
-      type,
-    };
-  }
-
-  private syncSatellitesActiveFlags() {
-    let totalInUse = 0;
-    for (const [key, sat] of this.satellitesMap.entries()) {
-      const sysSet = this.activeIdsBySystem.get(sat.system);
-      const isActive =
-        (sysSet?.has(sat.id) ?? false) ||
-        (sat.system === 'SBAS' && sat.snr > 20 && this.telemetry.fixQuality >= 2);
-      if (isActive !== sat.inUse) {
-        this.satellitesMap.set(key, { ...sat, inUse: isActive });
-      }
-      if (isActive) totalInUse++;
-    }
-    if (totalInUse > 0 && this.telemetry.satellitesInUse === 0) {
-      this.telemetry.satellitesInUse = totalInUse;
-    }
-  }
-
-  private updateModeLabel() {
-    const activeSystems = new Set<GnssConstellation>();
-    for (const sat of this.satellitesMap.values()) {
-      if (sat.inUse) activeSystems.add(sat.system);
-    }
-    this.telemetry.constellationsActive = Array.from(activeSystems);
-
-    if (this.telemetry.fixQuality === 0 && this.telemetry.latitude === null) {
-      this.telemetry.modeLabel = 'AGUARDANDO';
-      return;
-    }
-
-    const hasGps = activeSystems.has('GPS');
-    const hasGlonass = activeSystems.has('GLONASS');
-    const hasSbas = activeSystems.has('SBAS') || this.telemetry.fixQuality === 2;
-
-    if (hasGps && hasGlonass) {
-      this.telemetry.modeLabel = hasSbas ? 'GPS + GLONASS · DGPS' : 'GPS + GLONASS';
-    } else if (hasSbas) {
-      this.telemetry.modeLabel = 'DGPS';
-    } else if (hasGlonass) {
-      this.telemetry.modeLabel = 'GLONASS';
-    } else {
-      this.telemetry.modeLabel = 'GPS 3D';
-    }
-  }
-
-  getSortedSatellites(): SatelliteInfo[] {
-    return Array.from(this.satellitesMap.values()).sort((a, b) => {
-      if (a.inUse !== b.inUse) return a.inUse ? -1 : 1;
-      if (b.snr !== a.snr) return b.snr - a.snr;
-      return a.id - b.id;
-    });
   }
 }

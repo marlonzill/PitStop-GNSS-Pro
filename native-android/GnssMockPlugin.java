@@ -60,7 +60,7 @@ public class GnssMockPlugin extends Plugin implements GnssForegroundService.Tele
     @Override
     protected void handleOnPause() {
         super.handleOnPause();
-        // Pure background mode: suspend all WebView notifyListeners immediately
+        // Pure background mode: suspend 100% of WebView notifyListeners immediately
         GnssForegroundService.setAppInBackground(true);
     }
 
@@ -79,6 +79,49 @@ public class GnssMockPlugin extends Plugin implements GnssForegroundService.Tele
         call.resolve(res);
     }
 
+    private JSObject snapshotToJs(GnssForegroundService.TelemetrySnapshot snap) {
+        JSObject res = new JSObject();
+        res.put("connectionState", snap.connectionState);
+        if (!Double.isNaN(snap.latitude)) {
+            res.put("latitude", snap.latitude);
+        } else {
+            res.put("latitude", JSObject.NULL);
+        }
+        if (!Double.isNaN(snap.longitude)) {
+            res.put("longitude", snap.longitude);
+        } else {
+            res.put("longitude", JSObject.NULL);
+        }
+        res.put("gnssTime", snap.gnssTime);
+        res.put("injectedTime", snap.injectedTime);
+        res.put("mockLatencyMs", snap.mockLatencyMs);
+        res.put("hasFix", snap.hasFix);
+        res.put("fixQuality", snap.fixQuality);
+        res.put("fixQualityLabel", snap.fixQualityLabel);
+        res.put("updateRateHz", snap.updateRateHz);
+        res.put("speedKmh", snap.speedKmh);
+        res.put("speedMps", snap.speedMps);
+        res.put("bearingDeg", snap.bearingDeg);
+        res.put("ellipsoidalAltitudeM", snap.ellipsoidalAltitudeM);
+        res.put("orthometricAltitudeM", snap.orthometricAltitudeM);
+        res.put("geoidSeparationM", snap.geoidSeparationM);
+        res.put("hdop", snap.hdop);
+        res.put("accuracyM", snap.accuracyM);
+        res.put("totalSatsInUse", snap.totalSatsInUse);
+        res.put("gpsSatsInUse", snap.gpsSatsInUse);
+        res.put("glonassSatsInUse", snap.glonassSatsInUse);
+        res.put("ggaPackets", snap.ggaPackets);
+        res.put("rmcPackets", snap.rmcPackets);
+        res.put("droppedPackets", snap.droppedPackets);
+        return res;
+    }
+
+    @PluginMethod
+    public void getTelemetrySnapshot(PluginCall call) {
+        GnssForegroundService.TelemetrySnapshot snap = GnssForegroundService.getTelemetrySnapshot();
+        call.resolve(snapshotToJs(snap));
+    }
+
     @PluginMethod
     public void getBlackboxDiagnostics(PluginCall call) {
         GnssForegroundService.BlackboxSnapshot snap = GnssForegroundService.getBlackboxSnapshot();
@@ -89,21 +132,11 @@ public class GnssMockPlugin extends Plugin implements GnssForegroundService.Tele
         res.put("androidInjectHz", snap.androidInjectHz);
         res.put("maxPacketGapMs", snap.maxPacketGapMs);
         res.put("droppedPackets", snap.droppedPackets);
+        res.put("ggaPackets", snap.ggaPackets);
+        res.put("rmcPackets", snap.rmcPackets);
+        res.put("filteredSpikes", snap.filteredSpikes);
         res.put("watchdogTimeoutMs", snap.watchdogTimeoutMs);
         res.put("isBackgroundMode", snap.isBackgroundMode);
-        if (snap.receiverBatteryPercent >= 0) {
-            res.put("receiverBatteryPercent", snap.receiverBatteryPercent);
-        } else {
-            res.put("receiverBatteryPercent", JSObject.NULL);
-        }
-        res.put("receiverBatteryStatus", snap.receiverBatteryStatus);
-        res.put("receiverBatteryLow", snap.receiverBatteryLow);
-        res.put("receiverBatterySource", snap.receiverBatterySource);
-        if (!Double.isNaN(snap.receiverTempC)) {
-            res.put("receiverTempC", snap.receiverTempC);
-        } else {
-            res.put("receiverTempC", JSObject.NULL);
-        }
 
         JSArray eventsArray = new JSArray();
         for (GnssForegroundService.BlackboxEvent ev : snap.events) {
@@ -114,26 +147,6 @@ public class GnssMockPlugin extends Plugin implements GnssForegroundService.Tele
             eventsArray.put(obj);
         }
         res.put("events", eventsArray);
-        call.resolve(res);
-    }
-
-    @PluginMethod
-    public void getReceiverBattery(PluginCall call) {
-        GnssForegroundService.BlackboxSnapshot snap = GnssForegroundService.getBlackboxSnapshot();
-        JSObject res = new JSObject();
-        if (snap.receiverBatteryPercent >= 0) {
-            res.put("percent", snap.receiverBatteryPercent);
-        } else {
-            res.put("percent", JSObject.NULL);
-        }
-        res.put("status", snap.receiverBatteryStatus);
-        res.put("isLow", snap.receiverBatteryLow);
-        res.put("source", snap.receiverBatterySource);
-        if (!Double.isNaN(snap.receiverTempC)) {
-            res.put("temperatureC", snap.receiverTempC);
-        } else {
-            res.put("temperatureC", JSObject.NULL);
-        }
         call.resolve(res);
     }
 
@@ -274,7 +287,6 @@ public class GnssMockPlugin extends Plugin implements GnssForegroundService.Tele
             } catch (Exception ignored) {}
         }
 
-        // Safe OEM fallback to system Bluetooth settings
         try {
             Intent btIntent = new Intent(Settings.ACTION_BLUETOOTH_SETTINGS);
             btIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -393,15 +405,8 @@ public class GnssMockPlugin extends Plugin implements GnssForegroundService.Tele
 
     @PluginMethod
     public void setGnssOptions(PluginCall call) {
-        Boolean hold = call.getBoolean("staticHoldEnabled", false);
         Double factor = call.getDouble("odometerFactor", 1.0);
-        Boolean sound = call.getBoolean("soundAlertEnabled", true);
-
-        GnssForegroundService.updateLiveOptions(
-            hold != null ? hold : false,
-            factor != null ? factor : 1.0,
-            sound != null ? sound : true
-        );
+        GnssForegroundService.updateLiveOptions(factor != null ? factor : 1.0);
 
         JSObject res = new JSObject();
         res.put("updated", true);
@@ -416,7 +421,7 @@ public class GnssMockPlugin extends Plugin implements GnssForegroundService.Tele
             return;
         }
 
-        // Android 9 & 10 require system Location master toggle ON to allow Bluetooth SPP sockets
+        // Android 9 & 10 require system Location master toggle ON before opening Bluetooth SPP sockets
         if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.Q && !checkSystemLocationEnabled()) {
             try {
                 Intent locIntent = new Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS);
@@ -427,9 +432,7 @@ public class GnssMockPlugin extends Plugin implements GnssForegroundService.Tele
             return;
         }
 
-        Boolean hold = call.getBoolean("staticHoldEnabled", false);
         Double factor = call.getDouble("odometerFactor", 1.0);
-        Boolean sound = call.getBoolean("soundAlertEnabled", true);
 
         GnssForegroundService.setBridgeListener(this);
         this.pendingConnectCall = call;
@@ -437,9 +440,7 @@ public class GnssMockPlugin extends Plugin implements GnssForegroundService.Tele
         Intent serviceIntent = new Intent(getContext(), GnssForegroundService.class);
         serviceIntent.setAction(GnssForegroundService.ACTION_START);
         serviceIntent.putExtra(GnssForegroundService.EXTRA_ADDRESS, address);
-        serviceIntent.putExtra(GnssForegroundService.EXTRA_STATIC_HOLD, hold != null ? hold : false);
         serviceIntent.putExtra(GnssForegroundService.EXTRA_ODOMETER_FACTOR, factor != null ? factor : 1.0);
-        serviceIntent.putExtra(GnssForegroundService.EXTRA_SOUND_ALERT, sound != null ? sound : true);
 
         ContextCompat.startForegroundService(getContext(), serviceIntent);
     }
@@ -456,11 +457,8 @@ public class GnssMockPlugin extends Plugin implements GnssForegroundService.Tele
     }
 
     @Override
-    public void onNmeaLine(String sentence, long timestampMs) {
-        JSObject event = new JSObject();
-        event.put("sentence", sentence);
-        event.put("timestamp", timestampMs);
-        notifyListeners("onNmeaData", event);
+    public void onTelemetrySnapshot(GnssForegroundService.TelemetrySnapshot snapshot) {
+        notifyListeners("onTelemetrySnapshot", snapshotToJs(snapshot));
     }
 
     @Override
@@ -485,25 +483,6 @@ public class GnssMockPlugin extends Plugin implements GnssForegroundService.Tele
         } else {
             call.reject(errorMessage != null ? errorMessage : "Falha na conexão Bluetooth SPP.");
         }
-    }
-
-    @Override
-    public void onReceiverBattery(int percent, String status, boolean isLow, String source, double tempC) {
-        JSObject payload = new JSObject();
-        if (percent >= 0) {
-            payload.put("percent", percent);
-        } else {
-            payload.put("percent", JSObject.NULL);
-        }
-        payload.put("status", status);
-        payload.put("isLow", isLow);
-        payload.put("source", source);
-        if (!Double.isNaN(tempC)) {
-            payload.put("temperatureC", tempC);
-        } else {
-            payload.put("temperatureC", JSObject.NULL);
-        }
-        notifyListeners("onReceiverBattery", payload);
     }
 
     @Override
