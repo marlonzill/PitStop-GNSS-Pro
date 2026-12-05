@@ -54,14 +54,15 @@ public class GnssForegroundService extends Service {
 
     private static final String CHANNEL_ID = "pitstop_gnss_channel";
     private static final int NOTIFICATION_ID = 1042;
-    private static final String APP_VERSION = "v2.3.0";
+    private static final String APP_VERSION = "v2.4.0";
     private static final UUID SPP_UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB");
     private static final double KNOTS_TO_MPS = 0.514444444;
 
-    // Kinematic sanity filter & stale initial buffer protection
+    // Kinematic sanity filter & safe line-queue drain limits
     private static final double MAX_VALID_SPEED_KMH = 260.0;
     private static final double MAX_VALID_SPEED_MPS = MAX_VALID_SPEED_KMH / 3.6;
-    private static final long STALE_PACKET_MAX_AGE_MS = 1500L;
+    private static final int MAX_BUFFER_QUEUE_LINES = 15;
+    private static final int MAX_DRAIN_READ_LINES = 500;
 
     // Passive 10-second Watchdog & 250ms foreground UI throttle
     private static final long WATCHDOG_TIMEOUT_MS = 10000L;
@@ -238,7 +239,7 @@ public class GnssForegroundService extends Service {
     private static final AtomicLong filteredSpikeCount = new AtomicLong(0L);
     private static volatile long lastSpikeLogTimeMs = 0L;
     private static volatile long lastCorruptLogTimeMs = 0L;
-    private static volatile long lastStaleLogTimeMs = 0L;
+    private static volatile long lastBufferDrainLogTimeMs = 0L;
 
     // Persistent accumulated GGA + RMC state
     private static volatile double lastLat = Double.NaN;
@@ -298,7 +299,7 @@ public class GnssForegroundService extends Service {
             filteredSpikeCount.set(0L);
             lastSpikeLogTimeMs = 0L;
             lastCorruptLogTimeMs = 0L;
-            lastStaleLogTimeMs = 0L;
+            lastBufferDrainLogTimeMs = 0L;
             resetAccumulatedState();
         }
     }
@@ -727,8 +728,9 @@ public class GnssForegroundService extends Service {
     }
 
     /**
-     * Pure blocking line-by-line BufferedReader.readLine() loop (zero ready() polling, zero byte discarding).
-     * Wakes up on the exact millisecond each NMEA line arrives from Garmin GLO 2.
+     * Line-by-line BufferedReader.readLine() loop (zero inputStream.skip(), zero mid-sentence cuts).
+     * Wakes immediately via blocking readLine(); if more than 15 complete lines are already queued
+     * in the buffer, advances line-by-line with readLine() to the newest tail before injecting.
      */
     private void startNmeaReaderLoop() {
         readerThread = new Thread(() -> {
@@ -739,8 +741,8 @@ public class GnssForegroundService extends Service {
                 );
 
                 while (isRunning.get()) {
-                    String line = reader.readLine();
-                    if (line == null) {
+                    String firstLine = reader.readLine();
+                    if (firstLine == null) {
                         if (shouldMaintainConnection.get()) {
                             long nowEof = System.currentTimeMillis();
                             logBlackboxEvent("ERROR", "Stream Bluetooth SPP encerrado (EOF).");
@@ -749,29 +751,66 @@ public class GnssForegroundService extends Service {
                         break;
                     }
 
-                    String trimmed = line.trim();
-                    if (trimmed.isEmpty()) {
-                        continue;
+                    List<String> pendingLines = new ArrayList<>();
+                    pendingLines.add(firstLine);
+                    while (isRunning.get() && pendingLines.size() < MAX_DRAIN_READ_LINES && reader.ready()) {
+                        String nextLine = reader.readLine();
+                        if (nextLine == null) {
+                            break;
+                        }
+                        pendingLines.add(nextLine);
                     }
 
                     long nowMs = System.currentTimeMillis();
-
-                    // Rule 1: Strict NMEA Checksum (XOR) Validation before any parsing
-                    if (!isValidNmeaChecksum(trimmed)) {
-                        long totalCorrupt = corruptedChecksumPackets.incrementAndGet();
-                        if (nowMs - lastCorruptLogTimeMs > 2000L) {
-                            lastCorruptLogTimeMs = nowMs;
-                            logBlackboxEvent(
-                                "DROP",
-                                "Pacote NMEA corrompido rejeitado (Checksum XOR inválido). Total: " + totalCorrupt
-                            );
-                        }
-                        continue;
-                    }
-
                     lastPacketTimeMs = nowMs;
 
-                    processNmeaLine(trimmed, nowMs);
+                    int totalLines = pendingLines.size();
+                    boolean isBufferDrain = totalLines > MAX_BUFFER_QUEUE_LINES;
+                    int startIdx = 0;
+
+                    if (isBufferDrain) {
+                        startIdx = totalLines - MAX_BUFFER_QUEUE_LINES;
+                        long totalDropped = droppedDelayedPackets.addAndGet(startIdx);
+                        if (nowMs - lastBufferDrainLogTimeMs > 2000L) {
+                            lastBufferDrainLogTimeMs = nowMs;
+                            logBlackboxEvent(
+                                "DROP",
+                                "Fila Bluetooth com " + totalLines + " linhas avançada com readLine() (" + startIdx + " antigas descartadas; total: " + totalDropped + ")."
+                            );
+                        }
+                    }
+
+                    boolean sawFixUpdateInDrain = false;
+                    for (int i = startIdx; i < totalLines; i++) {
+                        String trimmed = pendingLines.get(i).trim();
+                        if (trimmed.isEmpty()) {
+                            continue;
+                        }
+
+                        // Strict NMEA Checksum (XOR) validation before parsing
+                        if (!isValidNmeaChecksum(trimmed)) {
+                            long totalCorrupt = corruptedChecksumPackets.incrementAndGet();
+                            if (nowMs - lastCorruptLogTimeMs > 2000L) {
+                                lastCorruptLogTimeMs = nowMs;
+                                logBlackboxEvent(
+                                    "DROP",
+                                    "Pacote NMEA corrompido rejeitado (Checksum XOR inválido). Total: " + totalCorrupt
+                                );
+                            }
+                            continue;
+                        }
+
+                        boolean updated = processNmeaLine(trimmed, nowMs, !isBufferDrain);
+                        if (updated) {
+                            sawFixUpdateInDrain = true;
+                        }
+                    }
+
+                    // After draining >15 queued lines to the latest complete epoch, inject once with current time
+                    if (isBufferDrain && sawFixUpdateInDrain && hasValidFix && !Double.isNaN(lastLat) && !Double.isNaN(lastLon)) {
+                        recordRxPacket(nowMs);
+                        injectMockLocation(nowMs);
+                    }
 
                     // Send accumulated telemetry snapshot every 250ms when app is visible; 0 IPC when minimized
                     if (!appInBackground && (nowMs - lastUiEmitMs >= UI_EMIT_INTERVAL_MS)) {
@@ -815,37 +854,32 @@ public class GnssForegroundService extends Service {
         return xor == expected;
     }
 
-    private void processNmeaLine(String sentence, long nowMs) {
+    private boolean processNmeaLine(String sentence, long nowMs, boolean injectImmediately) {
         int star = sentence.indexOf('*');
         String body = star > 0 ? sentence.substring(1, star) : sentence.substring(1);
         String[] parts = body.split(",", -1);
-        if (parts.length < 2) return;
+        if (parts.length < 2) return false;
 
         String header = parts[0].toUpperCase(Locale.US);
         String type = header.length() >= 5 ? header.substring(2) : "";
 
         if ("GGA".equals(type) && parts.length >= 10) {
             ggaPacketCount.incrementAndGet();
-            handleGgaSentence(parts, nowMs);
+            return handleGgaSentence(parts, nowMs);
         } else if ("RMC".equals(type) && parts.length >= 10) {
             rmcPacketCount.incrementAndGet();
-            handleRmcSentence(parts, nowMs);
+            return handleRmcSentence(parts, nowMs, injectImmediately);
         } else if ("GSA".equals(type) && parts.length >= 18) {
             handleGsaSentence(header, parts);
         }
+        return false;
         // $GPGSV / $GLGSV / $GNVTG / etc. never overwrite lastLat / lastLon / lastAlt / lastFixQuality
     }
 
-    private void handleGgaSentence(String[] parts, long nowMs) {
+    private boolean handleGgaSentence(String[] parts, long nowMs) {
         if (!parts[1].isEmpty()) {
             long epoch = parseGnssUtcEpochMs(parts[1], nowMs);
             if (epoch > 0L) {
-                long packetAgeMs = nowMs - epoch;
-                if (packetAgeMs > STALE_PACKET_MAX_AGE_MS) {
-                    droppedDelayedPackets.incrementAndGet();
-                    logStalePacketDropped("GGA antigo de buffer descartado (idade: " + packetAgeMs + " ms > 1500 ms).", nowMs);
-                    return;
-                }
                 lastGnssEpochMs = epoch;
                 lastGnssTime = formatLocalTimeMs(epoch);
             }
@@ -892,6 +926,7 @@ public class GnssForegroundService extends Service {
                 } catch (NumberFormatException ignored) {}
             }
             lastEllipsoidalAlt = lastAlt + lastGeoid;
+            return true;
         } else {
             if (hasValidFix || lastFixQuality > 0) {
                 hasValidFix = false;
@@ -901,22 +936,17 @@ public class GnssForegroundService extends Service {
             }
             lastFixQuality = 0;
             updateFixQualityLabel();
+            return false;
         }
     }
 
-    private void handleRmcSentence(String[] parts, long nowMs) {
+    private boolean handleRmcSentence(String[] parts, long nowMs, boolean injectImmediately) {
         if (!parts[9].isEmpty() && parts[9].length() >= 6) {
             parseNmeaDate(parts[9]);
         }
         if (!parts[1].isEmpty()) {
             long epoch = parseGnssUtcEpochMs(parts[1], nowMs);
             if (epoch > 0L) {
-                long packetAgeMs = nowMs - epoch;
-                if (packetAgeMs > STALE_PACKET_MAX_AGE_MS) {
-                    droppedDelayedPackets.incrementAndGet();
-                    logStalePacketDropped("RMC antigo de buffer descartado (idade: " + packetAgeMs + " ms > 1500 ms).", nowMs);
-                    return;
-                }
                 lastGnssEpochMs = epoch;
                 lastGnssTime = formatLocalTimeMs(epoch);
             }
@@ -951,7 +981,7 @@ public class GnssForegroundService extends Service {
                                 + String.format(Locale.US, "%.1f", mps * 3.6) + " km/h).",
                             nowMs
                         );
-                        return;
+                        return false;
                     }
                 } catch (NumberFormatException ignored) {}
             }
@@ -966,9 +996,13 @@ public class GnssForegroundService extends Service {
 
             // Immediately fuse accumulated GGA position/altitude with RMC speed/bearing and inject
             if (!Double.isNaN(lastLat) && !Double.isNaN(lastLon)) {
-                recordRxPacket(nowMs);
-                injectMockLocation(nowMs);
+                if (injectImmediately) {
+                    recordRxPacket(nowMs);
+                    injectMockLocation(nowMs);
+                }
+                return true;
             }
+            return false;
         } else if ("V".equals(parts[2])) {
             if (hasValidFix) {
                 hasValidFix = false;
@@ -979,6 +1013,7 @@ public class GnssForegroundService extends Service {
                 playNativeAlertBeep(nowMs);
             }
         }
+        return false;
     }
 
     private void handleGsaSentence(String header, String[] parts) {
@@ -1114,23 +1149,8 @@ public class GnssForegroundService extends Service {
         }
     }
 
-    private void logStalePacketDropped(String msg, long nowMs) {
-        if (nowMs - lastStaleLogTimeMs > 2000L) {
-            lastStaleLogTimeMs = nowMs;
-            logBlackboxEvent("DROP", msg);
-        }
-    }
-
     private void injectMockLocation(long nowMs) {
         if (Double.isNaN(lastLat) || Double.isNaN(lastLon) || lastLat == 0.0) return;
-
-        // Rule 2 safety guard: reject stale packet (> 1500 ms) before injecting Mock Location
-        if (lastGnssEpochMs > 0L && (nowMs - lastGnssEpochMs) > STALE_PACKET_MAX_AGE_MS) {
-            long ageMs = nowMs - lastGnssEpochMs;
-            droppedDelayedPackets.incrementAndGet();
-            logStalePacketDropped("Injeção Mock bloqueada para pacote antigo (" + ageMs + " ms > 1500 ms).", nowMs);
-            return;
-        }
 
         // Kinematic Sanity Filter #1: reject impossible speeds (> 260 km/h)
         if ((lastSpeedMs * 3.6) > MAX_VALID_SPEED_KMH) {
@@ -1178,6 +1198,7 @@ public class GnssForegroundService extends Service {
         double effectiveVdop = (lastVdop > 0.0) ? lastVdop : lastHdop;
         float verticalAccuracy = (float) Math.max(0.5, effectiveVdop * 2.5);
 
+        long injectNowMs = System.currentTimeMillis();
         long elapsedNanos = SystemClock.elapsedRealtimeNanos();
         boolean injectedAny = false;
 
@@ -1190,7 +1211,7 @@ public class GnssForegroundService extends Service {
                 loc.setSpeed((float) lastSpeedMs);
                 loc.setBearing((float) lastBearing);
                 loc.setAccuracy(horizontalAccuracy);
-                loc.setTime(nowMs);
+                loc.setTime(injectNowMs);
                 loc.setElapsedRealtimeNanos(elapsedNanos);
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -1205,14 +1226,12 @@ public class GnssForegroundService extends Service {
         }
 
         if (injectedAny) {
-            recordInjectPacket(nowMs);
+            recordInjectPacket(injectNowMs);
             lastInjectedLat = lastLat;
             lastInjectedLon = lastLon;
-            lastInjectedAtMs = nowMs;
-            lastInjectedTime = formatLocalTimeMs(nowMs);
-            if (lastGnssEpochMs > 0L) {
-                lastMockLatencyMs = nowMs - lastGnssEpochMs;
-            }
+            lastInjectedAtMs = injectNowMs;
+            lastInjectedTime = formatLocalTimeMs(injectNowMs);
+            lastMockLatencyMs = Math.max(0L, injectNowMs - nowMs);
         }
     }
 

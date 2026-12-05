@@ -48,7 +48,7 @@ export function buildFullReportText(
     `Taxa Recebida Garmin: ${diagnostics ? diagnostics.garminRxHz.toFixed(1) : '0.0'} Hz`,
     `Taxa Injetada Android: ${diagnostics ? diagnostics.androidInjectHz.toFixed(1) : '0.0'} Hz`,
     `Intervalo Máximo entre Pacotes: ${diagnostics?.maxPacketGapMs ?? 0} ms`,
-    `Pacotes Atrasados Descartados (>1500 ms): ${diagnostics?.droppedPackets ?? snapshot.droppedPackets}`,
+    `Linhas Antigas de Fila Descartadas (>15 linhas): ${diagnostics?.droppedPackets ?? snapshot.droppedPackets}`,
     `Pacotes Corrompidos Rejeitados (Checksum): ${diagnostics?.corruptedPackets ?? snapshot.corruptedPackets}`,
     `Picos Cinemáticos Filtrados (>260 km/h): ${diagnostics?.filteredSpikes ?? 0}`,
     `Status Watchdog SPP: Ativo (${diagnostics?.watchdogTimeoutMs ?? 10000} ms)`,

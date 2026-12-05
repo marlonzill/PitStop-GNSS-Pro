@@ -3,7 +3,6 @@ import type { GnssTelemetrySnapshot } from '../types/gnss';
 const KNOTS_TO_MPS = 0.514444444;
 const MAX_VALID_SPEED_KMH = 260.0;
 const MAX_VALID_SPEED_MPS = MAX_VALID_SPEED_KMH / 3.6;
-const STALE_PACKET_MAX_AGE_MS = 1500;
 
 export function computeNmeaChecksum(bodyWithoutDollarOrStar: string): string {
   let xor = 0;
@@ -216,11 +215,6 @@ export class NmeaStreamParser {
       if (fields[1]) {
         const epoch = this.parseGnssUtcEpochMs(fields[1], nowMs);
         if (epoch !== null) {
-          // Rule 2: Discard stale buffered packets (> 1500 ms)
-          if (nowMs - epoch > STALE_PACKET_MAX_AGE_MS) {
-            this.snap.droppedPackets += 1;
-            return;
-          }
           this.lastGnssEpochMs = epoch;
           this.snap.gnssTime = formatLocalTimeMs(epoch);
         }
@@ -263,11 +257,6 @@ export class NmeaStreamParser {
       if (fields[1]) {
         const epoch = this.parseGnssUtcEpochMs(fields[1], nowMs);
         if (epoch !== null) {
-          // Rule 2: Discard stale buffered packets (> 1500 ms)
-          if (nowMs - epoch > STALE_PACKET_MAX_AGE_MS) {
-            this.snap.droppedPackets += 1;
-            return;
-          }
           this.lastGnssEpochMs = epoch;
           this.snap.gnssTime = formatLocalTimeMs(epoch);
         }

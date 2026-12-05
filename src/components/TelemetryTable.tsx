@@ -133,7 +133,7 @@ export const TelemetryTable: React.FC<TelemetryTableProps> = ({
       value: String(snapshot.rmcPackets),
     },
     {
-      label: 'Pacotes Atrasados Descartados (>1500 ms)',
+      label: 'Linhas Antigas de Fila Descartadas (>15 linhas)',
       value: String(snapshot.droppedPackets),
       accent: snapshot.droppedPackets > 0 ? 'amber' : 'default',
     },
