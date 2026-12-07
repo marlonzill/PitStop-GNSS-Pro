@@ -1,6 +1,7 @@
 import type { GnssTelemetrySnapshot } from '../types/gnss';
 
-const KNOTS_TO_MPS = 0.514444444;
+const KNOTS_TO_KMH = 1.852;
+const STATIONARY_NOISE_CUTOFF_KMH = 1.5;
 const MAX_VALID_SPEED_KMH = 260.0;
 const MAX_VALID_SPEED_MPS = MAX_VALID_SPEED_KMH / 3.6;
 
@@ -233,10 +234,12 @@ export class NmeaStreamParser {
         }
         const knots = Number.parseFloat(fields[7]);
         if (!Number.isNaN(knots)) {
-          const mps = Math.max(0, knots) * KNOTS_TO_MPS * this.odometerFactor;
+          const rawKmh = Math.max(0, knots) * KNOTS_TO_KMH * this.odometerFactor;
+          const speedKmh = rawKmh < STATIONARY_NOISE_CUTOFF_KMH ? 0.0 : rawKmh;
+          const mps = speedKmh / 3.6;
           if (mps <= MAX_VALID_SPEED_MPS) {
+            this.snap.speedKmh = speedKmh;
             this.snap.speedMps = mps;
-            this.snap.speedKmh = mps * 3.6;
           }
         }
         const bearing = Number.parseFloat(fields[8]);

@@ -254,7 +254,7 @@ export default function App() {
         if (!active) return;
         setConnectionState(state);
         if (state === 'reconnecting') {
-          setFeedbackMsg('Watchdog 10s: queda real detectada. Reconectando automaticamente...');
+          setFeedbackMsg('Watchdog 5s: queda real detectada. Reconectando automaticamente...');
         } else if (state === 'connected') {
           setFeedbackMsg('Fluxo 10 Hz ativo.');
         }

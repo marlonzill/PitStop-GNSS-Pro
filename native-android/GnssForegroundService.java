@@ -54,18 +54,20 @@ public class GnssForegroundService extends Service {
 
     private static final String CHANNEL_ID = "pitstop_gnss_channel";
     private static final int NOTIFICATION_ID = 1042;
-    private static final String APP_VERSION = "v2.4.0";
+    private static final String APP_VERSION = "v2.5.1";
     private static final UUID SPP_UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB");
-    private static final double KNOTS_TO_MPS = 0.514444444;
+    private static final float KNOTS_TO_MPS = 0.514444f;
+    private static final byte[] KEEPALIVE_BYTES = "\r\n".getBytes(StandardCharsets.US_ASCII);
 
-    // Kinematic sanity filter & safe line-queue drain limits
+    // Kinematic sanity filter & full-queue drain safety cap
     private static final double MAX_VALID_SPEED_KMH = 260.0;
     private static final double MAX_VALID_SPEED_MPS = MAX_VALID_SPEED_KMH / 3.6;
-    private static final int MAX_BUFFER_QUEUE_LINES = 15;
-    private static final int MAX_DRAIN_READ_LINES = 500;
+    private static final int MAX_DRAIN_READ_LINES = 1000;
 
-    // Passive 10-second Watchdog & 250ms foreground UI throttle
-    private static final long WATCHDOG_TIMEOUT_MS = 10000L;
+    // Anti-Sniff Keep-Alive (2000ms), Watchdog (5000ms), GSV 1Hz throttle & 250ms UI throttle
+    private static final long WATCHDOG_TIMEOUT_MS = 5000L;
+    private static final long BT_KEEPALIVE_INTERVAL_MS = 2000L;
+    private static final long GSV_THROTTLE_MS = 1000L;
     private static final long ALARM_COOLDOWN_MS = 2500L;
     private static final long UI_EMIT_INTERVAL_MS = 250L;
     private static final int MAX_BLACKBOX_EVENTS = 150;
@@ -260,6 +262,7 @@ public class GnssForegroundService extends Service {
     private static volatile double lastBearing = 0.0;
     private static volatile String lastGnssTime = "--:--:--.---";
     private static volatile String lastInjectedTime = "--:--:--.---";
+    private static volatile String lastGgaUtc = "";
     private static volatile long lastGnssEpochMs = 0L;
     private static volatile long lastMockLatencyMs = 0L;
     private static volatile boolean hasValidFix = false;
@@ -323,6 +326,7 @@ public class GnssForegroundService extends Service {
         lastBearing = 0.0;
         lastGnssTime = "--:--:--.---";
         lastInjectedTime = "--:--:--.---";
+        lastGgaUtc = "";
         lastGnssEpochMs = 0L;
         lastMockLatencyMs = 0L;
         hasValidFix = false;
@@ -463,10 +467,13 @@ public class GnssForegroundService extends Service {
     private volatile String activeDeviceAddress = null;
     private volatile String activeDeviceName = "Receptor GNSS";
     private volatile long lastPacketTimeMs = 0L;
+    private volatile long lastKeepAliveMs = 0L;
+    private volatile long lastGsvElapsedMs = 0L;
     private volatile long lastAlarmTimeMs = 0L;
     private volatile long lastUiEmitMs = 0L;
 
     private BluetoothSocket btSocket;
+    private volatile OutputStream btOutputStream;
     private Thread readerThread;
     private ScheduledExecutorService watchdogExecutor;
     private PowerManager.WakeLock wakeLock;
@@ -605,7 +612,7 @@ public class GnssForegroundService extends Service {
     private void startConnectionAsync(String address) {
         disconnectInternal(true);
         resetSessionMetrics();
-        logBlackboxEvent("CONNECT", "PitStop GNSS Pro " + APP_VERSION + ": iniciando conexão SPP readLine() com " + address + " (Watchdog 10000ms).");
+        logBlackboxEvent("CONNECT", "PitStop GNSS Pro " + APP_VERSION + ": iniciando conexão SPP Zero-Delay com " + address + " (Watchdog 5000ms · Keep-Alive 2000ms).");
 
         BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
         if (adapter == null) {
@@ -697,15 +704,15 @@ public class GnssForegroundService extends Service {
         String lowerName = devName.toLowerCase(Locale.US);
 
         btSocket = connectWithFallbacks(device);
+        btOutputStream = btSocket.getOutputStream();
 
         // Skip $PMTK220,100*2F on Garmin / GLO devices to prevent initial buffer stalls
         if (lowerName.contains("garmin") || lowerName.contains("glo")) {
             logBlackboxEvent("CONNECT", "Receptor Garmin/GLO detectado: comando $PMTK220 omitido.");
         } else {
             try {
-                OutputStream rawOut = btSocket.getOutputStream();
-                rawOut.write("$PMTK220,100*2F\r\n".getBytes(StandardCharsets.US_ASCII));
-                rawOut.flush();
+                btOutputStream.write("$PMTK220,100*2F\r\n".getBytes(StandardCharsets.US_ASCII));
+                btOutputStream.flush();
                 logBlackboxEvent("CONNECT", "Comando 10 Hz ($PMTK220,100*2F) enviado via Bluetooth SPP.");
             } catch (Exception cmdErr) {
                 logBlackboxEvent("FALLBACK", "Aviso ao enviar comando 10 Hz: " + cmdErr.getMessage());
@@ -716,7 +723,10 @@ public class GnssForegroundService extends Service {
         synchronized (TELEMETRY_LOCK) {
             prevPositionPacketMs = 0L;
         }
-        lastPacketTimeMs = System.currentTimeMillis();
+        long now = System.currentTimeMillis();
+        lastPacketTimeMs = now;
+        lastKeepAliveMs = now;
+        lastGsvElapsedMs = 0L;
         isRunning.set(true);
         startNmeaReaderLoop();
     }
@@ -728,9 +738,11 @@ public class GnssForegroundService extends Service {
     }
 
     /**
-     * Line-by-line BufferedReader.readLine() loop (zero inputStream.skip(), zero mid-sentence cuts).
-     * Wakes immediately via blocking readLine(); if more than 15 complete lines are already queued
-     * in the buffer, advances line-by-line with readLine() to the newest tail before injecting.
+     * Zero-Delay Full-Queue Drain Loop:
+     * 1) Blocks on reader.readLine() until at least one complete line arrives.
+     * 2) While reader.ready() is true, drains ALL queued lines until the buffer is 100% empty.
+     * 3) Validates XOR checksum on every complete line, keeps ONLY the newest GGA, newest RMC, and latest GSA.
+     * 4) Updates position/altitude/HDOP on GGA (no injection), and injects ONCE per cycle on RMC.
      */
     private void startNmeaReaderLoop() {
         readerThread = new Thread(() -> {
@@ -764,24 +776,15 @@ public class GnssForegroundService extends Service {
                     long nowMs = System.currentTimeMillis();
                     lastPacketTimeMs = nowMs;
 
-                    int totalLines = pendingLines.size();
-                    boolean isBufferDrain = totalLines > MAX_BUFFER_QUEUE_LINES;
-                    int startIdx = 0;
+                    String latestGga = null;
+                    String latestRmc = null;
+                    String latestGpGsa = null;
+                    String latestGlGsa = null;
+                    String latestGnGsa = null;
+                    int ggaInBurst = 0;
+                    int rmcInBurst = 0;
 
-                    if (isBufferDrain) {
-                        startIdx = totalLines - MAX_BUFFER_QUEUE_LINES;
-                        long totalDropped = droppedDelayedPackets.addAndGet(startIdx);
-                        if (nowMs - lastBufferDrainLogTimeMs > 2000L) {
-                            lastBufferDrainLogTimeMs = nowMs;
-                            logBlackboxEvent(
-                                "DROP",
-                                "Fila Bluetooth com " + totalLines + " linhas avançada com readLine() (" + startIdx + " antigas descartadas; total: " + totalDropped + ")."
-                            );
-                        }
-                    }
-
-                    boolean sawFixUpdateInDrain = false;
-                    for (int i = startIdx; i < totalLines; i++) {
+                    for (int i = 0; i < pendingLines.size(); i++) {
                         String trimmed = pendingLines.get(i).trim();
                         if (trimmed.isEmpty()) {
                             continue;
@@ -800,17 +803,51 @@ public class GnssForegroundService extends Service {
                             continue;
                         }
 
-                        boolean updated = processNmeaLine(trimmed, nowMs, !isBufferDrain);
-                        if (updated) {
-                            sawFixUpdateInDrain = true;
+                        int star = trimmed.indexOf('*');
+                        String body = trimmed.substring(1, star);
+                        int comma = body.indexOf(',');
+                        String header = (comma > 0 ? body.substring(0, comma) : body).toUpperCase(Locale.US);
+                        String type = header.length() >= 5 ? header.substring(2) : "";
+
+                        if ("GGA".equals(type)) {
+                            ggaInBurst++;
+                            latestGga = trimmed;
+                        } else if ("RMC".equals(type)) {
+                            rmcInBurst++;
+                            latestRmc = trimmed;
+                        } else if ("GSA".equals(type)) {
+                            String talker = header.substring(0, 2);
+                            if ("GP".equals(talker)) latestGpGsa = trimmed;
+                            else if ("GL".equals(talker)) latestGlGsa = trimmed;
+                            else if ("GN".equals(talker)) latestGnGsa = trimmed;
+                        } else if ("GSV".equals(type)) {
+                            // Throttle satellite constellation sentences ($GPGSV/$GLGSV/$GAGSV/$GBGSV) to max 1 Hz
+                            long elapsedNow = SystemClock.elapsedRealtime();
+                            if (elapsedNow - lastGsvElapsedMs >= GSV_THROTTLE_MS) {
+                                lastGsvElapsedMs = elapsedNow;
+                            }
+                            continue;
                         }
                     }
 
-                    // After draining >15 queued lines to the latest complete epoch, inject once with current time
-                    if (isBufferDrain && sawFixUpdateInDrain && hasValidFix && !Double.isNaN(lastLat) && !Double.isNaN(lastLon)) {
-                        recordRxPacket(nowMs);
-                        injectMockLocation(nowMs);
+                    int discardedIntermediate = Math.max(0, ggaInBurst - 1) + Math.max(0, rmcInBurst - 1);
+                    if (discardedIntermediate > 0) {
+                        long totalDropped = droppedDelayedPackets.addAndGet(discardedIntermediate);
+                        if (nowMs - lastBufferDrainLogTimeMs > 2000L) {
+                            lastBufferDrainLogTimeMs = nowMs;
+                            logBlackboxEvent(
+                                "DROP",
+                                "Drenagem Zero-Delay descartou " + discardedIntermediate + " pacotes intermediários atrasados da fila (total: " + totalDropped + ")."
+                            );
+                        }
                     }
+
+                    // Process latest GSA -> latest GGA (updates coords/alt/HDOP only) -> latest RMC (10 Hz direct speed & single injection)
+                    if (latestGpGsa != null) processNmeaLine(latestGpGsa, nowMs);
+                    if (latestGlGsa != null) processNmeaLine(latestGlGsa, nowMs);
+                    if (latestGnGsa != null) processNmeaLine(latestGnGsa, nowMs);
+                    if (latestGga != null) processNmeaLine(latestGga, nowMs);
+                    if (latestRmc != null) processNmeaLine(latestRmc, nowMs);
 
                     // Send accumulated telemetry snapshot every 250ms when app is visible; 0 IPC when minimized
                     if (!appInBackground && (nowMs - lastUiEmitMs >= UI_EMIT_INTERVAL_MS)) {
@@ -854,30 +891,30 @@ public class GnssForegroundService extends Service {
         return xor == expected;
     }
 
-    private boolean processNmeaLine(String sentence, long nowMs, boolean injectImmediately) {
+    private void processNmeaLine(String sentence, long nowMs) {
         int star = sentence.indexOf('*');
         String body = star > 0 ? sentence.substring(1, star) : sentence.substring(1);
         String[] parts = body.split(",", -1);
-        if (parts.length < 2) return false;
+        if (parts.length < 2) return;
 
         String header = parts[0].toUpperCase(Locale.US);
         String type = header.length() >= 5 ? header.substring(2) : "";
 
         if ("GGA".equals(type) && parts.length >= 10) {
             ggaPacketCount.incrementAndGet();
-            return handleGgaSentence(parts, nowMs);
+            handleGgaSentence(parts, nowMs);
         } else if ("RMC".equals(type) && parts.length >= 10) {
             rmcPacketCount.incrementAndGet();
-            return handleRmcSentence(parts, nowMs, injectImmediately);
+            handleRmcSentence(parts, nowMs);
         } else if ("GSA".equals(type) && parts.length >= 18) {
             handleGsaSentence(header, parts);
         }
-        return false;
         // $GPGSV / $GLGSV / $GNVTG / etc. never overwrite lastLat / lastLon / lastAlt / lastFixQuality
     }
 
-    private boolean handleGgaSentence(String[] parts, long nowMs) {
+    private void handleGgaSentence(String[] parts, long nowMs) {
         if (!parts[1].isEmpty()) {
+            lastGgaUtc = parts[1];
             long epoch = parseGnssUtcEpochMs(parts[1], nowMs);
             if (epoch > 0L) {
                 lastGnssEpochMs = epoch;
@@ -926,7 +963,6 @@ public class GnssForegroundService extends Service {
                 } catch (NumberFormatException ignored) {}
             }
             lastEllipsoidalAlt = lastAlt + lastGeoid;
-            return true;
         } else {
             if (hasValidFix || lastFixQuality > 0) {
                 hasValidFix = false;
@@ -936,11 +972,10 @@ public class GnssForegroundService extends Service {
             }
             lastFixQuality = 0;
             updateFixQualityLabel();
-            return false;
         }
     }
 
-    private boolean handleRmcSentence(String[] parts, long nowMs, boolean injectImmediately) {
+    private void handleRmcSentence(String[] parts, long nowMs) {
         if (!parts[9].isEmpty() && parts[9].length() >= 6) {
             parseNmeaDate(parts[9]);
         }
@@ -959,8 +994,8 @@ public class GnssForegroundService extends Service {
                 updateFixQualityLabel();
             }
 
-            // Fallback: if GGA hasn't arrived yet in this session, seed lastLat/lastLon from RMC
-            if (Double.isNaN(lastLat) || Double.isNaN(lastLon) || lastLat == 0.0) {
+            // Update coordinates from RMC if GGA hasn't updated this UTC epoch yet
+            if (Double.isNaN(lastLat) || Double.isNaN(lastLon) || lastLat == 0.0 || !parts[1].equals(lastGgaUtc)) {
                 double lat = parseCoord(parts[3], parts[4]);
                 double lon = parseCoord(parts[5], parts[6]);
                 if (!Double.isNaN(lat) && !Double.isNaN(lon)) {
@@ -971,7 +1006,8 @@ public class GnssForegroundService extends Service {
 
             if (!parts[7].isEmpty()) {
                 try {
-                    double mps = Math.max(0.0, Double.parseDouble(parts[7]) * KNOTS_TO_MPS * odometerFactor);
+                    float knots = Float.parseFloat(parts[7]);
+                    double mps = Math.max(0.0, (knots * KNOTS_TO_MPS) * odometerFactor);
                     if (mps <= MAX_VALID_SPEED_MPS) {
                         lastSpeedMs = mps;
                     } else {
@@ -981,7 +1017,7 @@ public class GnssForegroundService extends Service {
                                 + String.format(Locale.US, "%.1f", mps * 3.6) + " km/h).",
                             nowMs
                         );
-                        return false;
+                        return;
                     }
                 } catch (NumberFormatException ignored) {}
             }
@@ -994,15 +1030,11 @@ public class GnssForegroundService extends Service {
                 } catch (NumberFormatException ignored) {}
             }
 
-            // Immediately fuse accumulated GGA position/altitude with RMC speed/bearing and inject
+            // Single synchronized LocationManager injection per 100ms cycle (on RMC with updated speed & bearing)
             if (!Double.isNaN(lastLat) && !Double.isNaN(lastLon)) {
-                if (injectImmediately) {
-                    recordRxPacket(nowMs);
-                    injectMockLocation(nowMs);
-                }
-                return true;
+                recordRxPacket(nowMs);
+                injectMockLocation(nowMs);
             }
-            return false;
         } else if ("V".equals(parts[2])) {
             if (hasValidFix) {
                 hasValidFix = false;
@@ -1013,7 +1045,6 @@ public class GnssForegroundService extends Service {
                 playNativeAlertBeep(nowMs);
             }
         }
-        return false;
     }
 
     private void handleGsaSentence(String header, String[] parts) {
@@ -1236,25 +1267,35 @@ public class GnssForegroundService extends Service {
     }
 
     /**
-     * Passive 10-second Watchdog:
-     * Since readLine() wakes immediately or throws IOException on real BT disconnect,
-     * the watchdog only triggers after 10000 ms of complete silence (tolerant to Android 15 micro-pauses).
+     * 5000ms Passive Watchdog + 2000ms Anti-Sniff Bluetooth Keep-Alive:
+     * Sends a lightweight \r\n every 2000ms so Android's Bluetooth controller does not enter Sniff Mode,
+     * and only triggers reconnect after 5000ms of true radio silence.
      */
     private void startWatchdog() {
         stopWatchdog();
+        lastKeepAliveMs = System.currentTimeMillis();
         watchdogExecutor = Executors.newSingleThreadScheduledExecutor();
         watchdogExecutor.scheduleWithFixedDelay(() -> {
             if (!shouldMaintainConnection.get() || activeDeviceAddress == null) return;
             if (isReconnecting.get()) return;
 
             long now = System.currentTimeMillis();
-            long elapsed = now - lastPacketTimeMs;
 
+            // Anti-Sniff keep-alive every 2000 ms
+            if (isRunning.get() && btOutputStream != null && (now - lastKeepAliveMs) >= BT_KEEPALIVE_INTERVAL_MS) {
+                lastKeepAliveMs = now;
+                try {
+                    btOutputStream.write(KEEPALIVE_BYTES);
+                    btOutputStream.flush();
+                } catch (Exception ignored) {}
+            }
+
+            long elapsed = now - lastPacketTimeMs;
             if (!isRunning.get() || (lastPacketTimeMs > 0 && elapsed > WATCHDOG_TIMEOUT_MS)) {
                 playNativeAlertBeep(now);
                 triggerAutoReconnect(elapsed);
             }
-        }, 2000, 1000, TimeUnit.MILLISECONDS);
+        }, 1000, 1000, TimeUnit.MILLISECONDS);
     }
 
     private void stopWatchdog() {
@@ -1283,9 +1324,9 @@ public class GnssForegroundService extends Service {
                 currentConnectionState = "reconnecting";
                 logBlackboxEvent(
                     "WATCHDOG",
-                    "Watchdog 10000ms acionado (silêncio de " + gapMs + " ms). Reconectando..."
+                    "Watchdog 5000ms acionado (silêncio de " + gapMs + " ms). Reconectando..."
                 );
-                emitState("reconnecting", "watchdog_10000ms");
+                emitState("reconnecting", "watchdog_5000ms");
                 closeSocketOnly();
 
                 BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
@@ -1451,6 +1492,12 @@ public class GnssForegroundService extends Service {
 
     private void closeSocketOnly() {
         isRunning.set(false);
+        if (btOutputStream != null) {
+            try {
+                btOutputStream.close();
+            } catch (Exception ignored) {}
+            btOutputStream = null;
+        }
         if (btSocket != null) {
             try {
                 btSocket.close();

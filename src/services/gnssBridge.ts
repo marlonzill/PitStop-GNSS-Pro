@@ -196,7 +196,7 @@ class GnssBridgeService {
       ggaPackets: snap.ggaPackets,
       rmcPackets: snap.rmcPackets,
       filteredSpikes: 0,
-      watchdogTimeoutMs: 10000,
+      watchdogTimeoutMs: 5000,
       isBackgroundMode: this.simBackground,
       events: [...this.simEvents],
     };
@@ -369,7 +369,7 @@ class GnssBridgeService {
     this.simDeviceName = dev.name;
     this.pushSimEvent(
       'CONNECT',
-      `Simulador conectado a ${dev.name} (${dev.address}) · Watchdog 10000ms.`
+      `Simulador conectado a ${dev.name} (${dev.address}) · Watchdog 5000ms · Keep-Alive 2000ms.`
     );
     this.startSimulator(dev.maxRateHz || 10);
     return { connected: true, deviceName: dev.name };

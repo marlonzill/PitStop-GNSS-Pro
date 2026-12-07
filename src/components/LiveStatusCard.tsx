@@ -57,7 +57,7 @@ export const LiveStatusCard: React.FC<LiveStatusCardProps> = ({
           <SatelliteDish className="w-5 h-5 text-amber-400 shrink-0" />
           <span className="font-display text-xs sm:text-sm font-bold tracking-wide text-amber-50">
             {connectionState === 'reconnecting'
-              ? 'WATCHDOG 10S • RECONECTANDO BLUETOOTH...'
+              ? 'WATCHDOG 5S • RECONECTANDO BLUETOOTH...'
               : 'BLUETOOTH OK • BUSCANDO SATÉLITES'}
           </span>
         </div>
