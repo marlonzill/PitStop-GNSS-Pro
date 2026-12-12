@@ -26,8 +26,7 @@ import android.os.Process;
 import android.os.SystemClock;
 import androidx.core.app.NotificationCompat;
 
-import java.io.BufferedReader;
-import java.io.InputStreamReader;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
@@ -54,15 +53,16 @@ public class GnssForegroundService extends Service {
 
     private static final String CHANNEL_ID = "pitstop_gnss_channel";
     private static final int NOTIFICATION_ID = 1042;
-    private static final String APP_VERSION = "v2.5.1";
+    private static final String APP_VERSION = "v2.6.0";
     private static final UUID SPP_UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB");
     private static final float KNOTS_TO_MPS = 0.514444f;
     private static final byte[] KEEPALIVE_BYTES = "\r\n".getBytes(StandardCharsets.US_ASCII);
 
-    // Kinematic sanity filter & full-queue drain safety cap
+    // Direct 256-byte SPP stream buffer & kinematic sanity filter
+    private static final int SPP_READ_BUFFER_BYTES = 256;
     private static final double MAX_VALID_SPEED_KMH = 260.0;
     private static final double MAX_VALID_SPEED_MPS = MAX_VALID_SPEED_KMH / 3.6;
-    private static final int MAX_DRAIN_READ_LINES = 1000;
+    private static final long GST_CACHE_MAX_AGE_MS = 5000L;
 
     // Anti-Sniff Keep-Alive (2000ms), Watchdog (5000ms), GSV 1Hz throttle & 250ms UI throttle
     private static final long WATCHDOG_TIMEOUT_MS = 5000L;
@@ -142,6 +142,7 @@ public class GnssForegroundService extends Service {
         public final double latitude;
         public final double longitude;
         public final String gnssTime;
+        public final String gnssUtc;
         public final String injectedTime;
         public final long mockLatencyMs;
         public final boolean hasFix;
@@ -170,6 +171,7 @@ public class GnssForegroundService extends Service {
             double latitude,
             double longitude,
             String gnssTime,
+            String gnssUtc,
             String injectedTime,
             long mockLatencyMs,
             boolean hasFix,
@@ -197,6 +199,7 @@ public class GnssForegroundService extends Service {
             this.latitude = latitude;
             this.longitude = longitude;
             this.gnssTime = gnssTime;
+            this.gnssUtc = gnssUtc;
             this.injectedTime = injectedTime;
             this.mockLatencyMs = mockLatencyMs;
             this.hasFix = hasFix;
@@ -261,10 +264,13 @@ public class GnssForegroundService extends Service {
     private static volatile double lastSpeedMs = 0.0;
     private static volatile double lastBearing = 0.0;
     private static volatile String lastGnssTime = "--:--:--.---";
+    private static volatile String lastGnssUtc = "";
     private static volatile String lastInjectedTime = "--:--:--.---";
     private static volatile String lastGgaUtc = "";
     private static volatile long lastGnssEpochMs = 0L;
     private static volatile long lastMockLatencyMs = 0L;
+    private static volatile double cachedGstRmsM = Double.NaN;
+    private static volatile long cachedGstElapsedMs = 0L;
     private static volatile boolean hasValidFix = false;
 
     public static void setBridgeListener(TelemetryBridgeListener listener) {
@@ -325,10 +331,13 @@ public class GnssForegroundService extends Service {
         lastSpeedMs = 0.0;
         lastBearing = 0.0;
         lastGnssTime = "--:--:--.---";
+        lastGnssUtc = "";
         lastInjectedTime = "--:--:--.---";
         lastGgaUtc = "";
         lastGnssEpochMs = 0L;
         lastMockLatencyMs = 0L;
+        cachedGstRmsM = Double.NaN;
+        cachedGstElapsedMs = 0L;
         hasValidFix = false;
     }
 
@@ -409,6 +418,7 @@ public class GnssForegroundService extends Service {
             lastLat,
             lastLon,
             lastGnssTime,
+            lastGnssUtc,
             lastInjectedTime,
             lastMockLatencyMs,
             fixActive,
@@ -484,6 +494,12 @@ public class GnssForegroundService extends Service {
     private volatile int gnssYear = -1;
     private volatile int gnssMonth = -1;
     private volatile int gnssDay = -1;
+
+    // Non-blocking 10 Hz epoch merger (hhmmss.ss)
+    private String currentEpochUtc = "";
+    private boolean epochHasGga = false;
+    private boolean epochHasRmc = false;
+    private boolean epochPublished = false;
 
     // Kinematic sanity filter anchor
     private volatile double lastInjectedLat = Double.NaN;
@@ -727,8 +743,16 @@ public class GnssForegroundService extends Service {
         lastPacketTimeMs = now;
         lastKeepAliveMs = now;
         lastGsvElapsedMs = 0L;
+        resetEpochState();
         isRunning.set(true);
         startNmeaReaderLoop();
+    }
+
+    private void resetEpochState() {
+        currentEpochUtc = "";
+        epochHasGga = false;
+        epochHasRmc = false;
+        epochPublished = false;
     }
 
     private void resetKinematicAnchor() {
@@ -738,23 +762,21 @@ public class GnssForegroundService extends Service {
     }
 
     /**
-     * Zero-Delay Full-Queue Drain Loop:
-     * 1) Blocks on reader.readLine() until at least one complete line arrives.
-     * 2) While reader.ready() is true, drains ALL queued lines until the buffer is 100% empty.
-     * 3) Validates XOR checksum on every complete line, keeps ONLY the newest GGA, newest RMC, and latest GSA.
-     * 4) Updates position/altitude/HDOP on GGA (no injection), and injects ONCE per cycle on RMC.
+     * Direct 256-byte InputStream SPP Loop (no BufferedReader 8KB hidden buffering, no Thread.sleep):
+     * Reads raw bytes with THREAD_PRIORITY_URGENT_AUDIO, assembles lines up to '\n', validates XOR checksum,
+     * and feeds the non-blocking 10 Hz hhmmss.ss epoch merger immediately.
      */
     private void startNmeaReaderLoop() {
         readerThread = new Thread(() -> {
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO);
             try {
-                BufferedReader reader = new BufferedReader(
-                    new InputStreamReader(btSocket.getInputStream(), StandardCharsets.US_ASCII)
-                );
+                InputStream in = btSocket.getInputStream();
+                byte[] buffer = new byte[SPP_READ_BUFFER_BYTES];
+                StringBuilder lineBuilder = new StringBuilder(128);
 
                 while (isRunning.get()) {
-                    String firstLine = reader.readLine();
-                    if (firstLine == null) {
+                    int bytesRead = in.read(buffer);
+                    if (bytesRead == -1) {
                         if (shouldMaintainConnection.get()) {
                             long nowEof = System.currentTimeMillis();
                             logBlackboxEvent("ERROR", "Stream Bluetooth SPP encerrado (EOF).");
@@ -762,92 +784,29 @@ public class GnssForegroundService extends Service {
                         }
                         break;
                     }
-
-                    List<String> pendingLines = new ArrayList<>();
-                    pendingLines.add(firstLine);
-                    while (isRunning.get() && pendingLines.size() < MAX_DRAIN_READ_LINES && reader.ready()) {
-                        String nextLine = reader.readLine();
-                        if (nextLine == null) {
-                            break;
-                        }
-                        pendingLines.add(nextLine);
+                    if (bytesRead == 0) {
+                        continue;
                     }
 
                     long nowMs = System.currentTimeMillis();
                     lastPacketTimeMs = nowMs;
 
-                    String latestGga = null;
-                    String latestRmc = null;
-                    String latestGpGsa = null;
-                    String latestGlGsa = null;
-                    String latestGnGsa = null;
-                    int ggaInBurst = 0;
-                    int rmcInBurst = 0;
-
-                    for (int i = 0; i < pendingLines.size(); i++) {
-                        String trimmed = pendingLines.get(i).trim();
-                        if (trimmed.isEmpty()) {
-                            continue;
-                        }
-
-                        // Strict NMEA Checksum (XOR) validation before parsing
-                        if (!isValidNmeaChecksum(trimmed)) {
-                            long totalCorrupt = corruptedChecksumPackets.incrementAndGet();
-                            if (nowMs - lastCorruptLogTimeMs > 2000L) {
-                                lastCorruptLogTimeMs = nowMs;
-                                logBlackboxEvent(
-                                    "DROP",
-                                    "Pacote NMEA corrompido rejeitado (Checksum XOR inválido). Total: " + totalCorrupt
-                                );
+                    for (int i = 0; i < bytesRead; i++) {
+                        int b = buffer[i] & 0xFF;
+                        if (b == '\n') {
+                            String rawLine = lineBuilder.toString().trim();
+                            lineBuilder.setLength(0);
+                            if (!rawLine.isEmpty()) {
+                                handleRawNmeaLine(rawLine, nowMs);
                             }
-                            continue;
-                        }
-
-                        int star = trimmed.indexOf('*');
-                        String body = trimmed.substring(1, star);
-                        int comma = body.indexOf(',');
-                        String header = (comma > 0 ? body.substring(0, comma) : body).toUpperCase(Locale.US);
-                        String type = header.length() >= 5 ? header.substring(2) : "";
-
-                        if ("GGA".equals(type)) {
-                            ggaInBurst++;
-                            latestGga = trimmed;
-                        } else if ("RMC".equals(type)) {
-                            rmcInBurst++;
-                            latestRmc = trimmed;
-                        } else if ("GSA".equals(type)) {
-                            String talker = header.substring(0, 2);
-                            if ("GP".equals(talker)) latestGpGsa = trimmed;
-                            else if ("GL".equals(talker)) latestGlGsa = trimmed;
-                            else if ("GN".equals(talker)) latestGnGsa = trimmed;
-                        } else if ("GSV".equals(type)) {
-                            // Throttle satellite constellation sentences ($GPGSV/$GLGSV/$GAGSV/$GBGSV) to max 1 Hz
-                            long elapsedNow = SystemClock.elapsedRealtime();
-                            if (elapsedNow - lastGsvElapsedMs >= GSV_THROTTLE_MS) {
-                                lastGsvElapsedMs = elapsedNow;
+                        } else if (b != '\r') {
+                            if (lineBuilder.length() < 256) {
+                                lineBuilder.append((char) b);
+                            } else {
+                                lineBuilder.setLength(0);
                             }
-                            continue;
                         }
                     }
-
-                    int discardedIntermediate = Math.max(0, ggaInBurst - 1) + Math.max(0, rmcInBurst - 1);
-                    if (discardedIntermediate > 0) {
-                        long totalDropped = droppedDelayedPackets.addAndGet(discardedIntermediate);
-                        if (nowMs - lastBufferDrainLogTimeMs > 2000L) {
-                            lastBufferDrainLogTimeMs = nowMs;
-                            logBlackboxEvent(
-                                "DROP",
-                                "Drenagem Zero-Delay descartou " + discardedIntermediate + " pacotes intermediários atrasados da fila (total: " + totalDropped + ")."
-                            );
-                        }
-                    }
-
-                    // Process latest GSA -> latest GGA (updates coords/alt/HDOP only) -> latest RMC (10 Hz direct speed & single injection)
-                    if (latestGpGsa != null) processNmeaLine(latestGpGsa, nowMs);
-                    if (latestGlGsa != null) processNmeaLine(latestGlGsa, nowMs);
-                    if (latestGnGsa != null) processNmeaLine(latestGnGsa, nowMs);
-                    if (latestGga != null) processNmeaLine(latestGga, nowMs);
-                    if (latestRmc != null) processNmeaLine(latestRmc, nowMs);
 
                     // Send accumulated telemetry snapshot every 250ms when app is visible; 0 IPC when minimized
                     if (!appInBackground && (nowMs - lastUiEmitMs >= UI_EMIT_INTERVAL_MS)) {
@@ -867,6 +826,21 @@ public class GnssForegroundService extends Service {
         }, "PitStop-FGS-NMEA-10Hz");
         readerThread.setPriority(Thread.MAX_PRIORITY);
         readerThread.start();
+    }
+
+    private void handleRawNmeaLine(String trimmed, long nowMs) {
+        if (!isValidNmeaChecksum(trimmed)) {
+            long totalCorrupt = corruptedChecksumPackets.incrementAndGet();
+            if (nowMs - lastCorruptLogTimeMs > 2000L) {
+                lastCorruptLogTimeMs = nowMs;
+                logBlackboxEvent(
+                    "DROP",
+                    "Pacote NMEA corrompido rejeitado (Checksum XOR inválido). Total: " + totalCorrupt
+                );
+            }
+            return;
+        }
+        processNmeaLine(trimmed, nowMs);
     }
 
     private static boolean isValidNmeaChecksum(String sentence) {
@@ -900,6 +874,20 @@ public class GnssForegroundService extends Service {
         String header = parts[0].toUpperCase(Locale.US);
         String type = header.length() >= 5 ? header.substring(2) : "";
 
+        if ("GSV".equals(type)) {
+            // Throttle satellite constellation sentences ($GPGSV/$GLGSV/$GAGSV/$GBGSV) to max 1 Hz
+            long elapsedNow = SystemClock.elapsedRealtime();
+            if (elapsedNow - lastGsvElapsedMs >= GSV_THROTTLE_MS) {
+                lastGsvElapsedMs = elapsedNow;
+            }
+            return;
+        }
+
+        if ("GST".equals(type) && parts.length >= 8) {
+            handleGstSentence(parts);
+            return;
+        }
+
         if ("GGA".equals(type) && parts.length >= 10) {
             ggaPacketCount.incrementAndGet();
             handleGgaSentence(parts, nowMs);
@@ -909,13 +897,62 @@ public class GnssForegroundService extends Service {
         } else if ("GSA".equals(type) && parts.length >= 18) {
             handleGsaSentence(header, parts);
         }
-        // $GPGSV / $GLGSV / $GNVTG / etc. never overwrite lastLat / lastLon / lastAlt / lastFixQuality
+    }
+
+    private void advanceEpochIfChanged(String utc, long nowMs) {
+        if (utc == null || utc.isEmpty()) return;
+        if (!currentEpochUtc.isEmpty() && !utc.equals(currentEpochUtc)) {
+            // Flush previous incomplete epoch immediately on arrival of a newer hhmmss.ss
+            if (!epochPublished && (epochHasGga || epochHasRmc)) {
+                publishCurrentEpoch(nowMs);
+            }
+            epochHasGga = false;
+            epochHasRmc = false;
+            epochPublished = false;
+        }
+        currentEpochUtc = utc;
+    }
+
+    private void publishCurrentEpoch(long nowMs) {
+        epochPublished = true;
+        if (hasValidFix && !Double.isNaN(lastLat) && !Double.isNaN(lastLon) && lastLat != 0.0) {
+            recordRxPacket(nowMs);
+            injectMockLocation(nowMs);
+        }
+    }
+
+    private void handleGstSentence(String[] parts) {
+        try {
+            if (!parts[6].isEmpty() && !parts[7].isEmpty()) {
+                double latErr = Double.parseDouble(parts[6]);
+                double lonErr = Double.parseDouble(parts[7]);
+                if (!Double.isNaN(latErr) && !Double.isNaN(lonErr) && latErr >= 0.0 && lonErr >= 0.0) {
+                    double rms = Math.sqrt((latErr * latErr) + (lonErr * lonErr));
+                    cachedGstRmsM = Math.max(0.1, rms);
+                    cachedGstElapsedMs = SystemClock.elapsedRealtime();
+                    lastAccuracyM = cachedGstRmsM;
+                }
+            }
+        } catch (NumberFormatException ignored) {}
+    }
+
+    private float computeHorizontalAccuracy() {
+        long elapsedNow = SystemClock.elapsedRealtime();
+        if (!Double.isNaN(cachedGstRmsM) && cachedGstElapsedMs > 0L && (elapsedNow - cachedGstElapsedMs) <= GST_CACHE_MAX_AGE_MS) {
+            return (float) Math.max(0.1, cachedGstRmsM);
+        }
+        float accFactor = (lastFixQuality == 2) ? 1.5f : 2.5f;
+        return (float) Math.max(0.5, lastHdop * accFactor);
     }
 
     private void handleGgaSentence(String[] parts, long nowMs) {
-        if (!parts[1].isEmpty()) {
-            lastGgaUtc = parts[1];
-            long epoch = parseGnssUtcEpochMs(parts[1], nowMs);
+        String utc = parts[1].trim();
+        advanceEpochIfChanged(utc, nowMs);
+
+        if (!utc.isEmpty()) {
+            lastGgaUtc = utc;
+            lastGnssUtc = utc;
+            long epoch = parseGnssUtcEpochMs(utc, nowMs);
             if (epoch > 0L) {
                 lastGnssEpochMs = epoch;
                 lastGnssTime = formatLocalTimeMs(epoch);
@@ -948,10 +985,9 @@ public class GnssForegroundService extends Service {
             if (!parts[8].isEmpty()) {
                 try {
                     lastHdop = Double.parseDouble(parts[8]);
-                    double accFactor = (lastFixQuality == 2) ? 1.8 : 2.5;
-                    lastAccuracyM = Math.max(0.5, lastHdop * accFactor);
                 } catch (NumberFormatException ignored) {}
             }
+            lastAccuracyM = computeHorizontalAccuracy();
             if (!parts[9].isEmpty()) {
                 try {
                     lastAlt = Double.parseDouble(parts[9]);
@@ -973,14 +1009,24 @@ public class GnssForegroundService extends Service {
             lastFixQuality = 0;
             updateFixQualityLabel();
         }
+
+        epochHasGga = true;
+        if (epochHasGga && epochHasRmc && !epochPublished) {
+            publishCurrentEpoch(nowMs);
+        }
     }
 
     private void handleRmcSentence(String[] parts, long nowMs) {
         if (!parts[9].isEmpty() && parts[9].length() >= 6) {
             parseNmeaDate(parts[9]);
         }
-        if (!parts[1].isEmpty()) {
-            long epoch = parseGnssUtcEpochMs(parts[1], nowMs);
+
+        String utc = parts[1].trim();
+        advanceEpochIfChanged(utc, nowMs);
+
+        if (!utc.isEmpty()) {
+            lastGnssUtc = utc;
+            long epoch = parseGnssUtcEpochMs(utc, nowMs);
             if (epoch > 0L) {
                 lastGnssEpochMs = epoch;
                 lastGnssTime = formatLocalTimeMs(epoch);
@@ -995,7 +1041,7 @@ public class GnssForegroundService extends Service {
             }
 
             // Update coordinates from RMC if GGA hasn't updated this UTC epoch yet
-            if (Double.isNaN(lastLat) || Double.isNaN(lastLon) || lastLat == 0.0 || !parts[1].equals(lastGgaUtc)) {
+            if (Double.isNaN(lastLat) || Double.isNaN(lastLon) || lastLat == 0.0 || !utc.equals(lastGgaUtc)) {
                 double lat = parseCoord(parts[3], parts[4]);
                 double lon = parseCoord(parts[5], parts[6]);
                 if (!Double.isNaN(lat) && !Double.isNaN(lon)) {
@@ -1029,12 +1075,6 @@ public class GnssForegroundService extends Service {
                     lastBearing = b;
                 } catch (NumberFormatException ignored) {}
             }
-
-            // Single synchronized LocationManager injection per 100ms cycle (on RMC with updated speed & bearing)
-            if (!Double.isNaN(lastLat) && !Double.isNaN(lastLon)) {
-                recordRxPacket(nowMs);
-                injectMockLocation(nowMs);
-            }
         } else if ("V".equals(parts[2])) {
             if (hasValidFix) {
                 hasValidFix = false;
@@ -1044,6 +1084,11 @@ public class GnssForegroundService extends Service {
                 logBlackboxEvent("FIX_LOST", "RMC reportou status V (Fix GPS perdido).");
                 playNativeAlertBeep(nowMs);
             }
+        }
+
+        epochHasRmc = true;
+        if (epochHasGga && epochHasRmc && !epochPublished) {
+            publishCurrentEpoch(nowMs);
         }
     }
 
@@ -1091,8 +1136,7 @@ public class GnssForegroundService extends Service {
         if (!parts[16].isEmpty()) {
             try {
                 lastHdop = Double.parseDouble(parts[16]);
-                double accFactor = (lastFixQuality == 2) ? 1.8 : 2.5;
-                lastAccuracyM = Math.max(0.5, lastHdop * accFactor);
+                lastAccuracyM = computeHorizontalAccuracy();
             } catch (NumberFormatException ignored) {}
         }
         if (!parts[17].isEmpty()) {
@@ -1223,8 +1267,7 @@ public class GnssForegroundService extends Service {
 
         double ellipsoidalAlt = lastAlt + lastGeoid;
         lastEllipsoidalAlt = ellipsoidalAlt;
-        double accFactor = (lastFixQuality == 2) ? 1.8 : 2.5;
-        float horizontalAccuracy = (float) Math.max(0.5, lastHdop * accFactor);
+        float horizontalAccuracy = computeHorizontalAccuracy();
         lastAccuracyM = horizontalAccuracy;
         double effectiveVdop = (lastVdop > 0.0) ? lastVdop : lastHdop;
         float verticalAccuracy = (float) Math.max(0.5, effectiveVdop * 2.5);
@@ -1246,9 +1289,9 @@ public class GnssForegroundService extends Service {
                 loc.setElapsedRealtimeNanos(elapsedNanos);
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    loc.setBearingAccuracyDegrees(1.5f);
+                    loc.setBearingAccuracyDegrees(1.0f);
                     loc.setVerticalAccuracyMeters(verticalAccuracy);
-                    loc.setSpeedAccuracyMetersPerSecond(0.15f);
+                    loc.setSpeedAccuracyMetersPerSecond(0.05f);
                 }
 
                 lm.setTestProviderLocation(provider, loc);

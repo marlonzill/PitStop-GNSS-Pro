@@ -1,16 +1,18 @@
 import React from 'react';
 import { CheckCircle2, Radio, SatelliteDish } from 'lucide-react';
-import type { ConnectionState, GnssTelemetrySnapshot } from '../types/gnss';
+import type { BlackboxDiagnostics, ConnectionState, GnssTelemetrySnapshot } from '../types/gnss';
 
 interface LiveStatusCardProps {
   connectionState: ConnectionState;
   snapshot: GnssTelemetrySnapshot;
+  diagnostics?: BlackboxDiagnostics | null;
   selectedDeviceName?: string;
 }
 
 export const LiveStatusCard: React.FC<LiveStatusCardProps> = ({
   connectionState,
   snapshot,
+  diagnostics,
   selectedDeviceName,
 }) => {
   const isConnected = connectionState === 'connected' || connectionState === 'reconnecting';
@@ -20,7 +22,23 @@ export const LiveStatusCard: React.FC<LiveStatusCardProps> = ({
     snapshot.latitude !== 0 &&
     snapshot.longitude !== null &&
     snapshot.longitude !== 0;
-  const rateText = snapshot.updateRateHz > 0 ? snapshot.updateRateHz.toFixed(1) : '10.0';
+
+  const mockHz =
+    diagnostics && diagnostics.androidInjectHz > 0
+      ? diagnostics.androidInjectHz
+      : snapshot.updateRateHz;
+  const rateText = mockHz > 0 ? mockHz.toFixed(1) : '0.0';
+  const fixTypeText =
+    snapshot.fixQuality === 2
+      ? 'DGPS-SBAS'
+      : snapshot.fixQuality === 4 || snapshot.fixQuality === 5
+        ? 'RTK'
+        : hasFix
+          ? 'GPS'
+          : 'SEM FIX';
+  const hdopText = snapshot.hdop > 0 ? snapshot.hdop.toFixed(2) : '--';
+  const accText = snapshot.accuracyM > 0 ? `±${snapshot.accuracyM.toFixed(1)} m` : '--';
+
   const deviceLabel = (snapshot.deviceName || selectedDeviceName || 'GARMIN GLO 2')
     .trim()
     .toUpperCase();
@@ -39,9 +57,13 @@ export const LiveStatusCard: React.FC<LiveStatusCardProps> = ({
           </span>
         </div>
 
-        <span className="font-mono text-xs font-semibold text-emerald-300 tabular-nums shrink-0">
-          {rateText} Hz · {snapshot.fixQualityLabel}
-        </span>
+        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono text-xs font-semibold text-emerald-200 tabular-nums shrink-0">
+          <span className="text-emerald-300">{rateText} Hz Mock</span>
+          <span aria-hidden="true" className="text-emerald-600">·</span>
+          <span>HDOP {hdopText} ({accText})</span>
+          <span aria-hidden="true" className="text-emerald-600">·</span>
+          <span className="text-white">{fixTypeText}</span>
+        </div>
       </div>
     );
   }

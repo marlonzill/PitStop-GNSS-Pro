@@ -80,6 +80,7 @@ export function createInitialTelemetrySnapshot(): GnssTelemetrySnapshot {
     latitude: null,
     longitude: null,
     gnssTime: '--:--:--.---',
+    gnssUtc: '',
     injectedTime: '--:--:--.---',
     mockLatencyMs: 0,
     hasFix: false,
@@ -113,6 +114,8 @@ export class NmeaStreamParser {
   private gnssDay = -1;
   private lastGnssEpochMs = 0;
   private gsaMode = 0;
+  private cachedGstRmsM: number | null = null;
+  private cachedGstAtMs = 0;
 
   setOdometerFactor(factor: number) {
     if (!Number.isNaN(factor)) {
@@ -128,6 +131,8 @@ export class NmeaStreamParser {
     this.gnssDay = -1;
     this.lastGnssEpochMs = 0;
     this.gsaMode = 0;
+    this.cachedGstRmsM = null;
+    this.cachedGstAtMs = 0;
   }
 
   getSnapshot(): GnssTelemetrySnapshot {
@@ -214,6 +219,7 @@ export class NmeaStreamParser {
         }
       }
       if (fields[1]) {
+        this.snap.gnssUtc = fields[1].trim();
         const epoch = this.parseGnssUtcEpochMs(fields[1], nowMs);
         if (epoch !== null) {
           this.lastGnssEpochMs = epoch;
@@ -258,6 +264,7 @@ export class NmeaStreamParser {
     } else if (type === 'GGA') {
       this.snap.ggaPackets += 1;
       if (fields[1]) {
+        this.snap.gnssUtc = fields[1].trim();
         const epoch = this.parseGnssUtcEpochMs(fields[1], nowMs);
         if (epoch !== null) {
           this.lastGnssEpochMs = epoch;
@@ -277,8 +284,12 @@ export class NmeaStreamParser {
       const hdop = Number.parseFloat(fields[8]);
       if (!Number.isNaN(hdop)) {
         this.snap.hdop = hdop;
-        const mult = this.snap.fixQuality === 2 ? 1.8 : 2.5;
-        this.snap.accuracyM = Math.max(0.5, hdop * mult);
+        if (this.cachedGstRmsM !== null && nowMs - this.cachedGstAtMs <= 5000) {
+          this.snap.accuracyM = this.cachedGstRmsM;
+        } else {
+          const mult = this.snap.fixQuality === 2 ? 1.5 : 2.5;
+          this.snap.accuracyM = Math.max(0.5, hdop * mult);
+        }
       }
       const altMsl = Number.parseFloat(fields[9]);
       const geoidSep = Number.parseFloat(fields[11]);
@@ -330,6 +341,15 @@ export class NmeaStreamParser {
       else if (talker === 'GN') {
         if (gps > 0) this.snap.gpsSatsInUse = gps;
         if (glonass > 0) this.snap.glonassSatsInUse = glonass;
+      }
+    } else if (type === 'GST' && fields.length >= 8) {
+      const latErr = Number.parseFloat(fields[6]);
+      const lonErr = Number.parseFloat(fields[7]);
+      if (!Number.isNaN(latErr) && !Number.isNaN(lonErr) && latErr >= 0 && lonErr >= 0) {
+        const rms = Math.max(0.1, Math.sqrt(latErr * latErr + lonErr * lonErr));
+        this.cachedGstRmsM = rms;
+        this.cachedGstAtMs = nowMs;
+        this.snap.accuracyM = rms;
       }
     }
   }

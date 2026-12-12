@@ -94,6 +94,7 @@ public class GnssMockPlugin extends Plugin implements GnssForegroundService.Tele
             res.put("longitude", JSObject.NULL);
         }
         res.put("gnssTime", snap.gnssTime);
+        res.put("gnssUtc", snap.gnssUtc);
         res.put("injectedTime", snap.injectedTime);
         res.put("mockLatencyMs", snap.mockLatencyMs);
         res.put("hasFix", snap.hasFix);

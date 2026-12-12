@@ -521,6 +521,7 @@ export default function App() {
         <LiveStatusCard
           connectionState={connectionState}
           snapshot={snapshot}
+          diagnostics={diagnostics}
           selectedDeviceName={selectedDeviceName}
         />
 

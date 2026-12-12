@@ -14,6 +14,7 @@ export interface GnssTelemetrySnapshot {
   latitude: number | null;
   longitude: number | null;
   gnssTime: string;
+  gnssUtc?: string;
   injectedTime: string;
   mockLatencyMs: number;
   hasFix: boolean;
